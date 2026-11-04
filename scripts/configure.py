@@ -139,6 +139,27 @@ GEAP_GOVERNANCE_OPTIONS = [
     },
 ]
 
+ADMIN_FEATURE_PROFILE_OPTIONS = [
+    {
+        "value": "opinionated",
+        "label": "(Recommended) Opinionated Enterprise Setup — Enable Skills, Skill Sharing, Projects, Canvas & Model Selector",
+        "description": "Enables skills, skill-sharing (without admin approval), Projects (disable-projects=OFF), Canvas, model-selector, session/group sharing, and speech-to-text",
+        "docs_url": "https://docs.cloud.google.com/gemini/enterprise/docs/overview",
+        "help_url": "https://docs.cloud.google.com/gemini/enterprise/docs/overview",
+        "doc_url": "https://docs.cloud.google.com/gemini/enterprise/docs/overview",
+        "default": True,
+    },
+    {
+        "value": "default",
+        "label": "GCP Default Setup — Leave Out-of-the-Box Defaults",
+        "description": "Leaves Discovery Engine Search Engine feature flags at GCP defaults (skills and projects disabled unless overridden in engine_features_override)",
+        "docs_url": "https://docs.cloud.google.com/gemini/enterprise/docs/overview",
+        "help_url": "https://docs.cloud.google.com/gemini/enterprise/docs/overview",
+        "doc_url": "https://docs.cloud.google.com/gemini/enterprise/docs/overview",
+        "default": False,
+    },
+]
+
 WORKSPACE_ACTIONS_OPTIONS = [
     {
         "value": "false",
@@ -597,6 +618,25 @@ def get_interactive_questions():
             ],
             "default": "false",
         },
+        {
+            "id": "admin_feature_profile",
+            "header": "Admin Feature Profile",
+            "question": "Do you want the Opinionated Enterprise Setup (enables Skills, Skill Sharing, Projects, Canvas, Model Selector) or the GCP Default Setup?",
+            "type": "single_select",
+            "is_multi_select": False,
+            "options": [
+                {
+                    "value": opt["value"],
+                    "label": opt["label"],
+                    "description": opt["description"],
+                    "docs_url": opt["docs_url"],
+                    "help_url": opt["docs_url"],
+                    "doc_url": opt["docs_url"],
+                }
+                for opt in ADMIN_FEATURE_PROFILE_OPTIONS
+            ],
+            "default": "opinionated",
+        },
     ]
 
 
@@ -837,6 +877,19 @@ def update_tfvars(tfvars_path, updates, stage=0, allow_enable=False, workdir="."
             content = re.sub(r'(^\s*enable_connectors\s*=.*$)', f"{gov_line}\n\\1", content, flags=re.MULTILINE)
         else:
             content += f"\n{gov_line}\n"
+
+    # 1.55 Update admin_feature_profile
+    if "admin_feature_profile" in updates and updates["admin_feature_profile"] is not None:
+        prof_val = str(updates["admin_feature_profile"]).strip().lower()
+        prof_line = f'admin_feature_profile    = "{prof_val}"'
+        if re.search(r'^\s*admin_feature_profile\s*=.*$', content, re.MULTILINE):
+            content = re.sub(r'^\s*admin_feature_profile\s*=.*$', prof_line, content, flags=re.MULTILINE)
+        elif re.search(r'^\s*planned_connectors\s*=.*$', content, re.MULTILINE):
+            content = re.sub(r'(^\s*planned_connectors\s*=.*$)', f"\\1\n{prof_line}", content, flags=re.MULTILINE)
+        elif re.search(r'^\s*enable_connectors\s*=.*$', content, re.MULTILINE):
+            content = re.sub(r'(^\s*enable_connectors\s*=.*$)', f"{prof_line}\n\\1", content, flags=re.MULTILINE)
+        else:
+            content += f"\n{prof_line}\n"
 
     # 1.6 Update enable_workspace_actions and workspace_actions_config
     if "enable_workspace_actions" in updates and updates["enable_workspace_actions"] is not None:
@@ -1927,6 +1980,13 @@ def main():
                 sys.exit(1)
             updates["geap_governance_mode"] = gov_mode.strip().lower()
 
+        if "admin_feature_profile" in updates:
+            prof_mode = updates["admin_feature_profile"]
+            if not isinstance(prof_mode, str) or prof_mode.strip().lower() not in {"opinionated", "default"}:
+                print(f"Error: Invalid admin_feature_profile '{prof_mode}'. Allowed: 'opinionated', 'default'", file=sys.stderr)
+                sys.exit(1)
+            updates["admin_feature_profile"] = prof_mode.strip().lower()
+
         stage = determine_stage(workdir, state_path, tfvars_path)
         update_tfvars(tfvars_path, updates, stage=stage, allow_enable=False, workdir=workdir)
 
@@ -1949,6 +2009,9 @@ def main():
     current_gov_mode = str(tfvars.get("geap_governance_mode", "none")).strip().lower()
     if current_gov_mode not in ("none", "foundation"):
         current_gov_mode = "none"
+    current_feature_profile = str(tfvars.get("admin_feature_profile", "opinionated")).strip().lower()
+    if current_feature_profile not in ("opinionated", "default"):
+        current_feature_profile = "opinionated"
 
     prompt_title = "Select planned enterprise connectors for Gemini Enterprise:"
     if args.non_interactive or not sys.stdin.isatty():
@@ -2020,12 +2083,20 @@ def main():
             if line and not is_placeholder(line):
                 wizard_updates["slack_instance_uri"] = line
 
+    prof_prompt_title = "Admin Feature Profile — Opinionated Enterprise Setup (Skills, Skill Sharing, Projects, Canvas) or GCP Default?"
+    if args.non_interactive or not sys.stdin.isatty():
+        chosen_feature_profile = fallback_single_select(prof_prompt_title, ADMIN_FEATURE_PROFILE_OPTIONS, current_feature_profile)
+    else:
+        chosen_feature_profile = interactive_single_select(prof_prompt_title, ADMIN_FEATURE_PROFILE_OPTIONS, current_feature_profile)
+    wizard_updates["admin_feature_profile"] = chosen_feature_profile
+
     update_tfvars(tfvars_path, wizard_updates, stage=stage, allow_enable=False, workdir=workdir)
 
     print()
     print("=" * 80)
     print(f"[SUCCESS] Configuration saved to {tfvars_path}:")
     print(f"  • planned_connectors                = {json.dumps(chosen_connectors)}")
+    print(f"  • admin_feature_profile             = \"{chosen_feature_profile}\"")
     print(f"  • geap_governance_mode              = \"{chosen_gov_mode}\"")
     print(f"  • enable_connectors                 = false (Stage 0 safety)")
     print(f"  • enable_jira_connector             = false (Stage 0 safety)")

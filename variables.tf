@@ -497,4 +497,28 @@ variable "hubspot_config" {
   }
 }
 
+variable "admin_feature_profile" {
+  type        = string
+  description = "Admin feature posture for Gemini Enterprise Search Engines: 'opinionated' (enables skills, skill sharing, projects, canvas, model selector, session/group sharing, and speech-to-text) or 'default' (leaves GCP out-of-the-box defaults)."
+  default     = "opinionated"
+
+  validation {
+    condition     = contains(["opinionated", "default"], var.admin_feature_profile)
+    error_message = "admin_feature_profile must be either 'opinionated' or 'default'."
+  }
+}
+
+variable "engine_features_override" {
+  type        = map(string)
+  description = "Optional map of Discovery Engine feature flags (e.g. { \"skill-sharing-without-admin-approval\" = \"FEATURE_STATE_OFF\" }) merged on top of admin_feature_profile."
+  default     = {}
+
+  validation {
+    condition = alltrue([
+      for k, v in var.engine_features_override : contains(["FEATURE_STATE_ON", "FEATURE_STATE_OFF"], v)
+    ])
+    error_message = "All values in engine_features_override must be 'FEATURE_STATE_ON' or 'FEATURE_STATE_OFF'."
+  }
+}
+
 

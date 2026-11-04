@@ -17,7 +17,9 @@ sa_email        = null # Optional: Custom provisioner service account email. If 
 # Discovery Engine, Workspace Connectors & Optional GEAP Agent Governance
 location                 = "global"
 planned_connectors       = ["workspace"]
-geap_governance_mode     = "none" # Set to "foundation" (or select in 'make configure') to enable GEAP Agent Registry, Gateway, Model Armor & Topology APIs
+admin_feature_profile    = "opinionated" # "opinionated" (enables skills, skill sharing, projects, canvas, model-selector, session/group sharing) or "default" (GCP out-of-the-box defaults)
+engine_features_override = {}            # Optional map of feature flags (e.g. { "skill-sharing-without-admin-approval" = "FEATURE_STATE_OFF" }) merged on top of admin_feature_profile
+geap_governance_mode     = "none"        # Set to "foundation" (or select in 'make configure') to enable GEAP Agent Registry, Gateway, Model Armor & Topology APIs
 enable_connectors        = false
 workspace_connectors     = ["google_mail", "google_calendar", "google_drive", "google_chat"]
 enable_workspace_actions = false # When true, enables Workspace Actions (FEDERATED + ACTIONS) with 3LO Web OAuth (export TF_VAR_workspace_oauth='{"client_id":"...","client_secret":"..."}') and BAP action catalog.

@@ -208,7 +208,22 @@ def check_search_engine(project_id, location, token):
         eng_id = eng.get("name", "").split("/")[-1]
         disp_name = eng.get("displayName", eng_id)
         data_stores = eng.get("dataStoreIds", [])
-        results.append((f"Search App ({eng_id})", "ACTIVE", f"DisplayName: '{disp_name}', DataStores: {len(data_stores)}"))
+        features = eng.get("features", {}) or {}
+        skills_on = features.get("skills") == "FEATURE_STATE_ON"
+        skill_sharing_on = features.get("skill-sharing") == "FEATURE_STATE_ON"
+        projects_on = features.get("disable-projects") == "FEATURE_STATE_OFF"
+        model_sel_on = features.get("model-selector") == "FEATURE_STATE_ON"
+        feat_summary = (
+            f"Skills: {'ON' if skills_on else 'OFF'}, "
+            f"SkillSharing: {'ON' if skill_sharing_on else 'OFF'}, "
+            f"Projects: {'ON' if projects_on else 'OFF'}, "
+            f"ModelSelector: {'ON' if model_sel_on else 'OFF'}"
+        )
+        results.append((
+            f"Search App ({eng_id})",
+            "ACTIVE",
+            f"DisplayName: '{disp_name}', DataStores: {len(data_stores)}, {feat_summary}",
+        ))
     return results
 
 

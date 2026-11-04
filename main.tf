@@ -685,6 +685,39 @@ locals {
   effective_sa_email  = trimspace(try(coalesce(var.sa_email), "")) != "" ? trimspace(var.sa_email) : null
   effective_folder_id = trimspace(try(coalesce(var.folder_id), "")) != "" ? trimspace(var.folder_id) : null
   effective_org_id    = local.effective_folder_id == null && trimspace(try(coalesce(var.org_id), "")) != "" ? trimspace(var.org_id) : null
+
+  # Opinionated admin feature posture for Gemini Enterprise Search Engines
+  opinionated_engine_features = {
+    "skills"                               = "FEATURE_STATE_ON"
+    "skill-sharing"                        = "FEATURE_STATE_ON"
+    "skill-sharing-without-admin-approval" = "FEATURE_STATE_ON"
+    "disable-projects"                     = "FEATURE_STATE_OFF"
+    "disable-canvas"                       = "FEATURE_STATE_OFF"
+    "model-selector"                       = "FEATURE_STATE_ON"
+    "session-sharing"                      = "FEATURE_STATE_ON"
+    "enable-end-user-sharing-with-groups"  = "FEATURE_STATE_ON"
+    "speech-to-text"                       = "FEATURE_STATE_ON"
+    "notebook-lm"                          = "FEATURE_STATE_ON"
+    "no-code-agent-builder"                = "FEATURE_STATE_ON"
+    "workflow-agents"                      = "FEATURE_STATE_ON"
+    "agent-gallery"                        = "FEATURE_STATE_ON"
+    "prompt-gallery"                       = "FEATURE_STATE_ON"
+    "personalization-memory"               = "FEATURE_STATE_ON"
+    "disable-agent-sharing"                = "FEATURE_STATE_OFF"
+    "agent-sharing-without-admin-approval" = "FEATURE_STATE_ON"
+    "disable-image-generation"             = "FEATURE_STATE_OFF"
+    "disable-video-generation"             = "FEATURE_STATE_OFF"
+    "disable-talk-to-content"              = "FEATURE_STATE_OFF"
+    "disable-google-drive-upload"          = "FEATURE_STATE_OFF"
+    "disable-onedrive-upload"              = "FEATURE_STATE_OFF"
+    "disable-welcome-emails"               = "FEATURE_STATE_OFF"
+    "mobile-app-access"                    = "FEATURE_STATE_OFF"
+  }
+
+  effective_engine_features = merge(
+    var.admin_feature_profile == "opinionated" ? local.opinionated_engine_features : {},
+    var.engine_features_override
+  )
 }
 
 # 0. Provision GCP Projects per Customer Environment
@@ -924,6 +957,7 @@ resource "google_discovery_engine_search_engine" "engines" {
   display_name      = "${var.customer_name} (${each.value.display_name}) Search App"
   industry_vertical = "GENERIC"
   app_type          = "APP_TYPE_INTRANET"
+  features          = length(local.effective_engine_features) > 0 ? local.effective_engine_features : null
 
   data_store_ids = distinct(concat(
     flatten([

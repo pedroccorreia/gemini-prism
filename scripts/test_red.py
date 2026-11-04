@@ -3393,5 +3393,56 @@ class TestMarketingCatalogAndPackager(unittest.TestCase):
         self.assertEqual(res["manifest"]["total_items"], 3)
 
 
+class TestAdminFeatureProfile(unittest.TestCase):
+    """Tests for admin_feature_profile ('opinionated' vs 'default') and engine_features_override."""
+
+    def test_variables_and_main_tf_declare_admin_feature_profile(self):
+        with open(os.path.join(REPO_ROOT, "variables.tf"), "r", encoding="utf-8") as f:
+            vars_tf = f.read()
+        with open(os.path.join(REPO_ROOT, "main.tf"), "r", encoding="utf-8") as f:
+            main_tf = f.read()
+
+        self.assertIn('variable "admin_feature_profile"', vars_tf)
+        self.assertIn('variable "engine_features_override"', vars_tf)
+        self.assertIn("opinionated_engine_features", main_tf)
+        self.assertIn('"skills"                               = "FEATURE_STATE_ON"', main_tf)
+        self.assertIn('"skill-sharing"                        = "FEATURE_STATE_ON"', main_tf)
+        self.assertIn('"skill-sharing-without-admin-approval" = "FEATURE_STATE_ON"', main_tf)
+        self.assertIn('"disable-projects"                     = "FEATURE_STATE_OFF"', main_tf)
+        self.assertIn('"model-selector"                       = "FEATURE_STATE_ON"', main_tf)
+        self.assertIn("features          = length(local.effective_engine_features) > 0 ? local.effective_engine_features : null", main_tf)
+
+    def test_configure_interactive_questions_and_update_tfvars_support_admin_feature_profile(self):
+        questions = configure_module.get_interactive_questions()
+        q_by_id = {q["id"]: q for q in questions}
+        self.assertIn("admin_feature_profile", q_by_id)
+        prof_q = q_by_id["admin_feature_profile"]
+        self.assertEqual(prof_q["default"], "opinionated")
+        opt_values = {o["value"] for o in prof_q["options"]}
+        self.assertEqual(opt_values, {"opinionated", "default"})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tfvars_path = os.path.join(tmpdir, "terraform.tfvars")
+            configure_module.update_tfvars(
+                tfvars_path,
+                {"planned_connectors": ["workspace"], "admin_feature_profile": "default"},
+                stage=0,
+                allow_enable=False,
+                workdir=tmpdir,
+            )
+            parsed = configure_module.parse_tfvars(tfvars_path)
+            self.assertEqual(parsed.get("admin_feature_profile"), "default")
+
+            configure_module.update_tfvars(
+                tfvars_path,
+                {"admin_feature_profile": "opinionated"},
+                stage=0,
+                allow_enable=False,
+                workdir=tmpdir,
+            )
+            parsed = configure_module.parse_tfvars(tfvars_path)
+            self.assertEqual(parsed.get("admin_feature_profile"), "opinionated")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

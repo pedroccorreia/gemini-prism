@@ -132,17 +132,15 @@ Run `gcloud auth application-default login` and `gcloud auth login` with a custo
 | `Error 400: DataStore ... currently exists in list at index N of Engine` | Deleting an existing connector before detaching its data store from `google_discovery_engine_search_engine` | Keep `lifecycle { create_before_destroy = true }` on `google_discovery_engine_data_connector.connectors` so the Engine updates before old collections are destroyed |
 | `DeleteCollection: 500 / spanner: value not found` | Deleting a `FEDERATED` connector while `state == "CREATING"` | Wait ~5m for BAP connection to reach `ACTIVE` or `FAILED` before deleting |
 | `assistant: 409 ALREADY_EXISTS` | Engine auto-creates `default_assistant` | Import into state before `make apply-connectors` |
+| `Google Search isn't available in this app / WidgetConfig assistantSettings null` | `APP_TYPE_INTRANET` engine missing `required_subscription_tier = "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT"` or Canvas missing `WEB_GROUNDING_TYPE_GOOGLE_SEARCH` | Ensure `search_engine_config` sets `SEARCH_TIER_ENTERPRISE` + `SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT` and `assistant_web_grounding_type = "WEB_GROUNDING_TYPE_GOOGLE_SEARCH"` |
 | `missing license_config_id` | Console only displays Subscription ID | Run `python3 scripts/allocate_licenses.py --discover` |
 | `distributeLicenseConfig: Insufficient` | Billing pool out of seats or auto-routed to 1st project | Increase order `quantity` (takes ~5m to activate) or partial-retract (`fullRetract: false`) auto-routed seats |
 | `Procurement Order: 400 on modify` | Order in `ORDER_STATE_PENDING_CANCELLATION` or wrong param | Revert cancellation first, then update `quantity` with `offer` URI |
 
 ## Repository Map
 - `assets/`: Vector SVGs (`prism-banner.svg`, `prism-logo.svg`, `prism-icon.svg`) and high-res brand artwork.
-- `Makefile`: Unified command surface (`make status`, `make plan-*`, `make apply-*`).
-- `RUNBOOK.md`: Complete human and agent deployment instructions.
+- `Makefile`, `RUNBOOK.md`: Unified command surface (`make status`, `make plan-*`, `make apply-*`) and staged deployment runbook.
 - `main.tf`, `variables.tf`, `outputs.tf`: Core Terraform configuration.
 - `scripts/configure.py`: Interactive connector onboarding wizard and variable audit engine.
-- `scripts/status.py`: Live phase detection engine.
-- `scripts/plan_guard.py`: Destructive change guard for `.tfplan`.
-- `scripts/allocate_licenses.py`: Seat distribution and verification tool.
-- `scripts/verify.py`: Post-deployment validation script.
+- `scripts/status.py`, `scripts/plan_guard.py`: Live phase detection engine and `.tfplan` destructive change guard.
+- `scripts/allocate_licenses.py`, `scripts/verify.py`: Seat distribution tool and post-deployment validation script.

@@ -192,9 +192,18 @@ def check_data_connectors(project_id, location, token):
     return results
 
 
+def discovery_engine_host(location="global"):
+    """Return Discovery Engine REST API hostname for global or regional locations."""
+    loc = str(location or "global").strip().lower()
+    if not loc or loc == "global":
+        return "discoveryengine.googleapis.com"
+    return f"{loc}-discoveryengine.googleapis.com"
+
+
 def check_search_engine(project_id, location, token):
-    """Check search engine configuration."""
-    url = f"https://discoveryengine.googleapis.com/v1beta/projects/{project_id}/locations/{location}/collections/default_collection/engines"
+    """Check search engine configuration, tier, and subscription tier."""
+    host = discovery_engine_host(location)
+    url = f"https://{host}/v1alpha/projects/{project_id}/locations/{location}/collections/default_collection/engines"
     res = make_request(url, token=token, project_id=project_id)
     if "_error" in res:
         return [("Search Engine", "ERROR", f"HTTP {res['_error']}: {res['_message']}")]
@@ -207,6 +216,10 @@ def check_search_engine(project_id, location, token):
     for eng in engines:
         eng_id = eng.get("name", "").split("/")[-1]
         disp_name = eng.get("displayName", eng_id)
+        app_type = eng.get("appType", "")
+        sec = eng.get("searchEngineConfig") or {}
+        search_tier = sec.get("searchTier") or "SEARCH_TIER_UNSPECIFIED"
+        req_sub_tier = sec.get("requiredSubscriptionTier") or "SUBSCRIPTION_TIER_UNSPECIFIED"
         data_stores = eng.get("dataStoreIds", [])
         features = eng.get("features", {}) or {}
         skills_on = features.get("skills") == "FEATURE_STATE_ON"
@@ -219,17 +232,35 @@ def check_search_engine(project_id, location, token):
             f"Projects: {'ON' if projects_on else 'OFF'}, "
             f"ModelSelector: {'ON' if model_sel_on else 'OFF'}"
         )
+        details = (
+            f"DisplayName: '{disp_name}', Tier: {search_tier}, SubTier: {req_sub_tier}, "
+            f"DataStores: {len(data_stores)}, {feat_summary}"
+        )
+        status = "ACTIVE"
+        if app_type == "APP_TYPE_INTRANET":
+            if req_sub_tier != "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT":
+                status = "ERROR"
+                details += (
+                    " — Split-Brain: APP_TYPE_INTRANET requires "
+                    "required_subscription_tier='SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT' "
+                    "so WidgetConfig.assistantSettings is populated"
+                )
+            elif search_tier != "SEARCH_TIER_ENTERPRISE":
+                status = "WARN"
+                details += " — Expected search_tier='SEARCH_TIER_ENTERPRISE'"
+
         results.append((
             f"Search App ({eng_id})",
-            "ACTIVE",
-            f"DisplayName: '{disp_name}', DataStores: {len(data_stores)}, {feat_summary}",
+            status,
+            details,
         ))
     return results
 
 
 def check_assistant(project_id, location, token):
-    """Check governed assistant configuration."""
-    url = f"https://discoveryengine.googleapis.com/v1beta/projects/{project_id}/locations/{location}/collections/default_collection/engines"
+    """Check governed assistant configuration and WidgetConfig web grounding parity."""
+    host = discovery_engine_host(location)
+    url = f"https://{host}/v1alpha/projects/{project_id}/locations/{location}/collections/default_collection/engines"
     engines_res = make_request(url, token=token, project_id=project_id)
     if "_error" in engines_res or not engines_res.get("engines"):
         return [("Assistant", "SKIPPED", "No search engine available")]
@@ -237,23 +268,48 @@ def check_assistant(project_id, location, token):
     results = []
     for eng in engines_res.get("engines", []):
         eng_name = eng.get("name")
-        a_url = f"https://discoveryengine.googleapis.com/v1alpha/{eng_name}/assistants/default_assistant"
+        a_url = f"https://{host}/v1alpha/{eng_name}/assistants/default_assistant"
         a_res = make_request(a_url, token=token, project_id=project_id)
         if "_error" in a_res:
             results.append(("Assistant (default_assistant)", "WARN", f"Not found or inaccessible (HTTP {a_res['_error']})"))
-        else:
-            grounding = a_res.get("webGroundingType", "DISABLED")
-            enabled_tools_map = a_res.get("enabledTools", {}) or {}
-            enabled_tool_names = [
-                ti.get("toolName")
-                for v in enabled_tools_map.values()
-                for ti in (v or {}).get("toolInfo", [])
-                if isinstance(ti, dict) and ti.get("toolName")
-            ]
-            details = f"Web Grounding: {grounding}"
-            if enabled_tool_names:
-                details += f", EnabledTools: {','.join(enabled_tool_names)}"
-            results.append(("Assistant (default_assistant)", "ACTIVE", details))
+            continue
+
+        grounding = a_res.get("webGroundingType", "DISABLED")
+        enabled_tools_map = a_res.get("enabledTools", {}) or {}
+        enabled_tool_names = [
+            ti.get("toolName")
+            for v in enabled_tools_map.values()
+            for ti in (v or {}).get("toolInfo", [])
+            if isinstance(ti, dict) and ti.get("toolName")
+        ]
+
+        w_url = f"https://{host}/v1alpha/{eng_name}/widgetConfigs/default_search_widget_config"
+        w_res = make_request(w_url, token=token, project_id=project_id)
+        assistant_settings = w_res.get("assistantSettings") if isinstance(w_res, dict) and "_error" not in w_res else None
+        widget_grounding_enabled = bool(
+            isinstance(assistant_settings, dict) and assistant_settings.get("googleSearchGroundingEnabled") is True
+        )
+
+        details = f"Web Grounding: {grounding}, WidgetWebGrounding: {widget_grounding_enabled}"
+        if enabled_tool_names:
+            details += f", EnabledTools: {','.join(enabled_tool_names)}"
+
+        status = "ACTIVE"
+        if grounding in ("WEB_GROUNDING_TYPE_GOOGLE_SEARCH", "WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH"):
+            if not isinstance(w_res, dict) or "_error" in w_res:
+                err_code = w_res.get("_error") if isinstance(w_res, dict) else "unknown"
+                status = "ERROR"
+                details += f" — Could not read default_search_widget_config (HTTP {err_code})"
+            elif not widget_grounding_enabled:
+                status = "ERROR"
+                details += (
+                    " — Split-Brain: default_assistant enables web grounding, but "
+                    "WidgetConfig.assistantSettings.googleSearchGroundingEnabled is False/null "
+                    "(ensure Search Engine sets app_type='APP_TYPE_INTRANET' and "
+                    "required_subscription_tier='SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT')"
+                )
+
+        results.append(("Assistant (default_assistant)", status, details))
     return results
 
 

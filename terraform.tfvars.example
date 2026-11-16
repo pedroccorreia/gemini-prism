@@ -45,7 +45,8 @@ workspace_actions_config = {
 extra_data_store_ids = {}
 
 # Gemini Enterprise Assistant Customization
-assistant_instructions = "You are an enterprise AI assistant helping employees find information across Google Workspace and internal knowledge bases. Provide accurate, helpful, and concise answers based on available enterprise data."
+assistant_instructions       = "You are an enterprise AI assistant helping employees find information across Google Workspace and internal knowledge bases. Provide accurate, helpful, and concise answers based on available enterprise data."
+assistant_web_grounding_type = "WEB_GROUNDING_TYPE_GOOGLE_SEARCH" # Canvas slide web images require "WEB_GROUNDING_TYPE_GOOGLE_SEARCH" ("WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH" is text-only grounding for strict ZDR/VPC-SC compliance; "WEB_GROUNDING_TYPE_DISABLED" disables web grounding).
 
 # Seat Allocations per Environment
 seat_allocations = {

@@ -169,6 +169,17 @@ variable "assistant_instructions" {
   default     = "You are an enterprise AI assistant helping employees find information across Google Workspace and internal knowledge bases. Provide accurate, helpful, and concise answers based on available enterprise data."
 }
 
+variable "assistant_web_grounding_type" {
+  type        = string
+  description = "Web grounding mode for the Gemini Enterprise default_assistant: 'WEB_GROUNDING_TYPE_GOOGLE_SEARCH' (required for Canvas slide web images and live Google Search grounding), 'WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH' (text-only web grounding for strict ZDR / VPC-SC compliance; Canvas slide web images unavailable), or 'WEB_GROUNDING_TYPE_DISABLED'."
+  default     = "WEB_GROUNDING_TYPE_GOOGLE_SEARCH"
+
+  validation {
+    condition     = contains(["WEB_GROUNDING_TYPE_GOOGLE_SEARCH", "WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH", "WEB_GROUNDING_TYPE_DISABLED"], var.assistant_web_grounding_type)
+    error_message = "assistant_web_grounding_type must be one of 'WEB_GROUNDING_TYPE_GOOGLE_SEARCH', 'WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH', or 'WEB_GROUNDING_TYPE_DISABLED'."
+  }
+}
+
 variable "seat_allocations" {
   type        = map(number)
   description = "Map of environment names to seat counts allocated (e.g. { prod = 4, non-prod = 1 })"

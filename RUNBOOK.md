@@ -259,6 +259,7 @@ stateDiagram-v2
 - If permission failure persists after 15 minutes: Escalate with the **dwd**, **jira**, **confluence**, **slack**, or **hubspot** template to re-verify Client ID and scope entries.
 - `google_discovery_engine_assistant.default` fails with `400` / `409` (`Only one assistant per engine is allowed` / `Already Exists`): Provisioning a search engine with `SEARCH_ADD_ON_LLM` automatically creates `default_assistant`. Import it into state (`terraform import 'google_discovery_engine_assistant.default["<env>"]' projects/<PROJECT_ID>/locations/global/collections/default_collection/engines/<ENGINE_ID>/assistants/default_assistant`) and re-run `make plan-connectors && make apply-connectors`.
 - **Workspace Actions report `ActionState: CREATING` or `ActionConfigured: False`**: Ensure `TF_VAR_workspace_oauth` (`client_id` and `client_secret`) is set in `.env.workspace` and run `python3 scripts/configure.py --sync-workspace-actions` (chained automatically in `make apply-connectors`).
+- **Web Grounding missing in Web App / Canvas reports *"Google Search isn't available in this app"***: Ensure `google_discovery_engine_search_engine.engines` (`APP_TYPE_INTRANET`) configures `search_tier = "SEARCH_TIER_ENTERPRISE"` and `required_subscription_tier = "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT"` so `WidgetConfig.assistantSettings` is populated, and keep `assistant_web_grounding_type = "WEB_GROUNDING_TYPE_GOOGLE_SEARCH"` (note: `"WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH"` provides text-only grounding for strict ZDR/VPC-SC compliance and does not supply web images in Canvas slides).
 
 **Checklist:**
 - [ ] `make plan-connectors` generated `.plans/connectors.tfplan` with 0 deletes/replaces
@@ -267,8 +268,8 @@ stateDiagram-v2
 - [ ] Atlassian Confluence connector provisioned with multi-entity federated data stores (if enabled)
 - [ ] Slack Enterprise federated connector provisioned with `conversation`, `message`, and `file` data stores (if enabled)
 - [ ] HubSpot CRM federated connector provisioned with `contacts`, `companies`, `deals`, and `tickets` data stores (if enabled)
-- [ ] Unified Search Engine provisioned for each environment with flattened connector data stores
-- [ ] Governed Gemini Enterprise Assistant provisioned with web grounding
+- [ ] Unified Search Engine provisioned (`SEARCH_TIER_ENTERPRISE` + `SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT`) with flattened connector data stores
+- [ ] Governed Gemini Enterprise Assistant provisioned with `assistant_web_grounding_type` (default `WEB_GROUNDING_TYPE_GOOGLE_SEARCH`)
 - [ ] Engine-scoped IAM permissions granted to User Cloud Identity Groups
 
 ---

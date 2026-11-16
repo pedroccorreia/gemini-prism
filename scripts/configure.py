@@ -1987,6 +1987,22 @@ def main():
                 sys.exit(1)
             updates["admin_feature_profile"] = prof_mode.strip().lower()
 
+        if "assistant_web_grounding_type" in updates:
+            wg_type = updates["assistant_web_grounding_type"]
+            valid_wg_types = {
+                "WEB_GROUNDING_TYPE_GOOGLE_SEARCH",
+                "WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH",
+                "WEB_GROUNDING_TYPE_DISABLED",
+            }
+            if not isinstance(wg_type, str) or wg_type.strip().upper() not in valid_wg_types:
+                print(
+                    f"Error: Invalid assistant_web_grounding_type '{wg_type}'. Allowed: "
+                    "'WEB_GROUNDING_TYPE_GOOGLE_SEARCH', 'WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH', 'WEB_GROUNDING_TYPE_DISABLED'",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            updates["assistant_web_grounding_type"] = wg_type.strip().upper()
+
         stage = determine_stage(workdir, state_path, tfvars_path)
         update_tfvars(tfvars_path, updates, stage=stage, allow_enable=False, workdir=workdir)
 

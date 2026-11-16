@@ -2645,6 +2645,7 @@ class TestBranchAndIssueContracts(unittest.TestCase):
                 "feat/interactive-connector-onboarding",
                 "feat/geap-governance-foundation",
                 "feat/hubspot-data-connector",
+                "feat/engine-assistant-tier-grounding",
                 "hubspot-data-connector",
                 "bugfix/fix-hubspot-connector",
                 "fix/review-hardening-phase1-2",
@@ -3442,6 +3443,184 @@ class TestAdminFeatureProfile(unittest.TestCase):
             )
             parsed = configure_module.parse_tfvars(tfvars_path)
             self.assertEqual(parsed.get("admin_feature_profile"), "opinionated")
+
+
+class TestEngineAssistantTierAndWebGrounding(unittest.TestCase):
+    """Contract and unit tests for Search Engine Assistant Tier & Web Grounding split-brain prevention."""
+
+    def test_main_tf_engine_tier_and_assistant_grounding_contracts(self):
+        """main.tf, variables.tf, and terraform.tfvars.example must configure SEARCH_TIER_ENTERPRISE, SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT, and assistant_web_grounding_type."""
+        with open(os.path.join(REPO_ROOT, "main.tf"), "r", encoding="utf-8") as f:
+            main_tf = f.read()
+        with open(os.path.join(REPO_ROOT, "variables.tf"), "r", encoding="utf-8") as f:
+            vars_tf = f.read()
+        with open(os.path.join(REPO_ROOT, "terraform.tfvars.example"), "r", encoding="utf-8") as f:
+            example_tf = f.read()
+
+        self.assertIn('search_tier                = "SEARCH_TIER_ENTERPRISE"', main_tf)
+        self.assertIn('required_subscription_tier = "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT"', main_tf)
+        self.assertIn('search_add_ons             = ["SEARCH_ADD_ON_LLM"]', main_tf)
+        self.assertNotIn("SEARCH_TIER_STANDARD", main_tf)
+        self.assertNotIn("search_engine_config[0].search_tier", main_tf)
+        self.assertIn("web_grounding_type = var.assistant_web_grounding_type", main_tf)
+
+        self.assertIn('variable "assistant_web_grounding_type"', vars_tf)
+        self.assertIn('"WEB_GROUNDING_TYPE_GOOGLE_SEARCH"', vars_tf)
+        self.assertIn('"WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH"', vars_tf)
+        self.assertIn('"WEB_GROUNDING_TYPE_DISABLED"', vars_tf)
+        self.assertIn("Canvas", vars_tf)
+
+        self.assertTrue(
+            re.search(
+                r'^\s*assistant_web_grounding_type\s*=\s*"WEB_GROUNDING_TYPE_GOOGLE_SEARCH"',
+                example_tf,
+                re.MULTILINE,
+            ),
+            "assistant_web_grounding_type must default to WEB_GROUNDING_TYPE_GOOGLE_SEARCH in terraform.tfvars.example",
+        )
+        self.assertIn("WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH", example_tf)
+        self.assertIn("Canvas", example_tf)
+
+    def test_configure_validates_assistant_web_grounding_type(self):
+        """configure.py accepts valid assistant_web_grounding_type values and rejects invalid ones."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cmd_base = [sys.executable, os.path.join(REPO_ROOT, "scripts", "configure.py"), "--workdir", tmpdir]
+
+            proc_ok = subprocess.run(
+                cmd_base + ["--apply-json", json.dumps({"assistant_web_grounding_type": "WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH"})],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            parsed = configure_module.parse_tfvars(os.path.join(tmpdir, "terraform.tfvars"))
+            self.assertEqual(parsed.get("assistant_web_grounding_type"), "WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH")
+
+            proc_set = subprocess.run(
+                cmd_base + ["--set", "assistant_web_grounding_type=WEB_GROUNDING_TYPE_DISABLED"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_set.returncode, 0, proc_set.stderr)
+            parsed2 = configure_module.parse_tfvars(os.path.join(tmpdir, "terraform.tfvars"))
+            self.assertEqual(parsed2.get("assistant_web_grounding_type"), "WEB_GROUNDING_TYPE_DISABLED")
+
+            proc_bad = subprocess.run(
+                cmd_base + ["--apply-json", json.dumps({"assistant_web_grounding_type": "WEB_GROUNDING_INVALID"})],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_bad.returncode, 1)
+            self.assertIn("Invalid assistant_web_grounding_type", proc_bad.stdout + proc_bad.stderr)
+
+    @patch("scripts.verify.make_request")
+    def test_verify_check_search_engine_tier_and_regional_host(self, mock_make_request):
+        """verify.check_search_engine uses v1alpha + regional host and flags missing SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT."""
+        captured_urls = []
+        engine_payload = {}
+
+        def side_effect(url, **kwargs):
+            captured_urls.append(url)
+            return engine_payload
+
+        mock_make_request.side_effect = side_effect
+
+        # Case 1: Compliant intranet engine in regional 'us' location -> ACTIVE
+        engine_payload = {
+            "engines": [
+                {
+                    "name": "projects/123456/locations/us/collections/default_collection/engines/acme-prod-search-engine",
+                    "displayName": "Acme (Production) Search App",
+                    "appType": "APP_TYPE_INTRANET",
+                    "dataStoreIds": ["drive-collection_google_drive"],
+                    "searchEngineConfig": {
+                        "searchTier": "SEARCH_TIER_ENTERPRISE",
+                        "requiredSubscriptionTier": "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT",
+                        "searchAddOns": ["SEARCH_ADD_ON_LLM"],
+                    },
+                    "features": {"skills": "FEATURE_STATE_ON"},
+                }
+            ]
+        }
+        res_ok = verify_module.check_search_engine("acme-prod", "us", "mock-token")
+        self.assertTrue(captured_urls[-1].startswith("https://us-discoveryengine.googleapis.com/v1alpha/"))
+        self.assertEqual(len(res_ok), 1)
+        self.assertEqual(res_ok[0][1], "ACTIVE")
+        self.assertIn("Tier: SEARCH_TIER_ENTERPRISE", res_ok[0][2])
+        self.assertIn("SubTier: SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT", res_ok[0][2])
+
+        # Case 2: Intranet engine missing requiredSubscriptionTier -> ERROR
+        engine_payload = {
+            "engines": [
+                {
+                    "name": "projects/123456/locations/global/collections/default_collection/engines/acme-prod-search-engine",
+                    "displayName": "Acme (Production) Search App",
+                    "appType": "APP_TYPE_INTRANET",
+                    "dataStoreIds": ["drive-collection_google_drive"],
+                    "searchEngineConfig": {
+                        "searchTier": "SEARCH_TIER_STANDARD",
+                    },
+                }
+            ]
+        }
+        res_err = verify_module.check_search_engine("acme-prod", "global", "mock-token")
+        self.assertTrue(captured_urls[-1].startswith("https://discoveryengine.googleapis.com/v1alpha/"))
+        self.assertEqual(res_err[0][1], "ERROR")
+        self.assertIn("SubTier: SUBSCRIPTION_TIER_UNSPECIFIED", res_err[0][2])
+        self.assertIn("SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT", res_err[0][2])
+
+    @patch("scripts.verify.make_request")
+    def test_verify_check_assistant_widget_config_split_brain(self, mock_make_request):
+        """verify.check_assistant flags ERROR when assistant enables web grounding but WidgetConfig.assistantSettings is null/False."""
+        assistant_payload = {}
+        widget_payload = {}
+
+        def side_effect(url, **kwargs):
+            if url.endswith("/engines"):
+                return {
+                    "engines": [
+                        {
+                            "name": "projects/123456/locations/global/collections/default_collection/engines/acme-prod-search-engine",
+                            "appType": "APP_TYPE_INTRANET",
+                        }
+                    ]
+                }
+            if url.endswith("/assistants/default_assistant"):
+                return assistant_payload
+            if url.endswith("/widgetConfigs/default_search_widget_config"):
+                return widget_payload
+            return {}
+
+        mock_make_request.side_effect = side_effect
+
+        # Case 1: Split-brain — default_assistant has Google Search, widgetConfig.assistantSettings is null -> ERROR
+        assistant_payload = {"webGroundingType": "WEB_GROUNDING_TYPE_GOOGLE_SEARCH"}
+        widget_payload = {"name": "default_search_widget_config", "assistantSettings": None}
+        res_null = verify_module.check_assistant("acme-prod", "global", "mock-token")
+        self.assertEqual(res_null[0][1], "ERROR")
+        self.assertIn("WidgetWebGrounding: False", res_null[0][2])
+        self.assertIn("Split-Brain", res_null[0][2])
+
+        # Case 2: Split-brain — Enterprise Web Search enabled, googleSearchGroundingEnabled is False -> ERROR
+        assistant_payload = {"webGroundingType": "WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH"}
+        widget_payload = {"assistantSettings": {"googleSearchGroundingEnabled": False}}
+        res_false = verify_module.check_assistant("acme-prod", "global", "mock-token")
+        self.assertEqual(res_false[0][1], "ERROR")
+        self.assertIn("WidgetWebGrounding: False", res_false[0][2])
+
+        # Case 3: Healthy — both default_assistant and widgetConfig enable web grounding -> ACTIVE
+        assistant_payload = {"webGroundingType": "WEB_GROUNDING_TYPE_GOOGLE_SEARCH"}
+        widget_payload = {"assistantSettings": {"googleSearchGroundingEnabled": True}}
+        res_ok = verify_module.check_assistant("acme-prod", "global", "mock-token")
+        self.assertEqual(res_ok[0][1], "ACTIVE")
+        self.assertIn("Web Grounding: WEB_GROUNDING_TYPE_GOOGLE_SEARCH", res_ok[0][2])
+        self.assertIn("WidgetWebGrounding: True", res_ok[0][2])
+
+        # Case 4: Intentionally disabled web grounding -> ACTIVE even when widget grounding is False
+        assistant_payload = {"webGroundingType": "WEB_GROUNDING_TYPE_DISABLED"}
+        widget_payload = {"assistantSettings": {"googleSearchGroundingEnabled": False}}
+        res_disabled = verify_module.check_assistant("acme-prod", "global", "mock-token")
+        self.assertEqual(res_disabled[0][1], "ACTIVE")
+        self.assertIn("Web Grounding: WEB_GROUNDING_TYPE_DISABLED", res_disabled[0][2])
 
 
 if __name__ == "__main__":

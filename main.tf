@@ -972,14 +972,9 @@ resource "google_discovery_engine_search_engine" "engines" {
   ))
 
   search_engine_config {
-    search_tier    = "SEARCH_TIER_STANDARD"
-    search_add_ons = ["SEARCH_ADD_ON_LLM"]
-  }
-
-  lifecycle {
-    ignore_changes = [
-      search_engine_config[0].search_tier,
-    ]
+    search_tier                = "SEARCH_TIER_ENTERPRISE"
+    required_subscription_tier = "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT"
+    search_add_ons             = ["SEARCH_ADD_ON_LLM"]
   }
 
   depends_on = [
@@ -1007,7 +1002,7 @@ resource "google_discovery_engine_assistant" "default" {
   engine_id          = google_discovery_engine_search_engine.engines[each.key].engine_id
   assistant_id       = "default_assistant"
   display_name       = "${var.customer_name} Assistant"
-  web_grounding_type = "WEB_GROUNDING_TYPE_GOOGLE_SEARCH"
+  web_grounding_type = var.assistant_web_grounding_type
 
   generation_config {
     default_language = "en"

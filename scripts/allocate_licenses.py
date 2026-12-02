@@ -6,8 +6,11 @@ Allocate, distribute, and manage Gemini Enterprise seat licenses across GCP cust
 import argparse
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -338,6 +341,145 @@ def emit_tfvars(allocations, location, token):
     return output_str
 
 
+def _format_license_config_names_block(license_config_names):
+    """Format a clean HCL `license_config_names = { ... }` assignment block."""
+    lines = ["license_config_names = {"]
+    for env_key, full_name in license_config_names.items():
+        lines.append(f"  {json.dumps(str(env_key))} = {json.dumps(str(full_name))}")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def _find_tfvars_block_span(content, var_name):
+    """Locate (start, end) character span of a top-level `<var_name> = { ... }` block."""
+    pattern = re.compile(rf"^[ \t]*{re.escape(var_name)}[ \t]*=[ \t]*\{{", re.MULTILINE)
+    match = pattern.search(content)
+    if not match:
+        return None
+
+    start = match.start()
+    i = match.end() - 1
+    depth = 0
+    in_string = False
+    in_line_comment = False
+    in_block_comment = False
+    n = len(content)
+
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if in_string:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        if ch == "#":
+            in_line_comment = True
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return (start, i + 1)
+        i += 1
+
+    return None
+
+
+def write_license_config_names_tfvars(tfvars_path, license_config_names):
+    """Persist `license_config_names` to tfvars_path atomically, preserving comments."""
+    block = _format_license_config_names_block(license_config_names)
+    abs_path = os.path.abspath(tfvars_path)
+    parent_dir = os.path.dirname(abs_path) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+
+    existing = ""
+    existing_mode = None
+    if os.path.exists(abs_path):
+        existing_mode = stat.S_IMODE(os.stat(abs_path).st_mode)
+        with open(abs_path, "r", encoding="utf-8") as f:
+            existing = f.read()
+
+    if existing:
+        span = _find_tfvars_block_span(existing, "license_config_names")
+        if span is not None:
+            start, end = span
+            new_content = existing[:start] + block + existing[end:]
+        else:
+            sep = "" if existing.endswith("\n\n") else ("\n" if existing.endswith("\n") else "\n\n")
+            new_content = existing + sep + block + "\n"
+    else:
+        new_content = block + "\n"
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent_dir,
+            prefix=".tfvars.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_f:
+            tmp_path = tmp_f.name
+            tmp_f.write(new_content)
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        os.replace(tmp_path, abs_path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    return block
+
+
+class _TrackExplicitAction(argparse.Action):
+    """Store an argument value and record that the flag was explicitly passed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
 def distribute_license_config(billing_account, license_config_id, project_number, seat_count, token, central_project, location="global", dry_run=False, target_license_config_id=None):
     """Distribute licenseConfig seats from Billing Account level to target GCP project number with retry/backoff."""
     url = f"{_discovery_engine_base_url()}/v1alpha/billingAccounts/{billing_account}/billingAccountLicenseConfigs/{license_config_id}:distributeLicenseConfig"
@@ -463,6 +605,18 @@ def main():
     parser.add_argument("--skip-preflight", action="store_true", help="Skip preflight assertion checks.")
     parser.add_argument("--json", action="store_true", help="Output summary in JSON format.")
     parser.add_argument("--emit-tfvars", action="store_true", help="Emit license_config_names HCL block for terraform.tfvars.")
+    parser.add_argument(
+        "--tfvars-file",
+        default="terraform.tfvars",
+        action=_TrackExplicitAction,
+        help="Path to terraform.tfvars for persisting license_config_names after --distribute (default: terraform.tfvars).",
+    )
+    parser.add_argument(
+        "--no-auto-bind",
+        action="store_true",
+        default=False,
+        help="Skip binding default_user_store auto-registration and writing license_config_names after --distribute.",
+    )
 
     args = parser.parse_args()
 
@@ -570,6 +724,49 @@ def main():
             print("\n[DRY RUN] No distribution changes executed.")
         else:
             print("\nSeat distribution successfully completed across projects!")
+            if not args.no_auto_bind:
+                print(f"\n-------------------------------------------------------")
+                print(f" Binding User Store Auto-Registration & Persisting tfvars")
+                print(f"-------------------------------------------------------")
+                active_map = {}
+                for item in allocations:
+                    p_id = item.get("project_id")
+                    seats = int(item.get("seat_count") or 0)
+                    if not p_id or seats <= 0:
+                        continue
+                    env_key = item.get("environment") or p_id
+                    try:
+                        cfgs = get_license_configs(p_id, location, token)
+                        active_cfg = next(
+                            (c for c in cfgs if c.get("state") == "ACTIVE" and not c.get("freeTrial")),
+                            None,
+                        )
+                        if not active_cfg or not active_cfg.get("name"):
+                            print(f"  • Project: {p_id:<22} -> Skipping auto-register (No active distributed licenseConfig found)")
+                            continue
+                        full_cfg_name = active_cfg["name"]
+                        effective_seats = active_cfg.get("licenseCount", seats)
+                        configure_auto_register(
+                            p_id,
+                            location,
+                            full_cfg_name,
+                            token,
+                            seat_count=effective_seats,
+                            dry_run=False,
+                        )
+                        active_map[env_key] = full_cfg_name
+                    except Exception as e:
+                        print(f"\n[FATAL] Failed configuring auto-registration for {p_id}: {e}", file=sys.stderr)
+                        sys.exit(1)
+
+                tfvars_explicit = getattr(args, "_tfvars_file_explicit", False)
+                if active_map and (os.path.exists(args.tfvars_file) or tfvars_explicit):
+                    try:
+                        write_license_config_names_tfvars(args.tfvars_file, active_map)
+                        print(f"\nPersisted license_config_names to {args.tfvars_file}")
+                    except Exception as e:
+                        print(f"\n[FATAL] Failed persisting license_config_names to {args.tfvars_file}: {e}", file=sys.stderr)
+                        sys.exit(1)
         return
 
     # If --configure-auto-register is requested

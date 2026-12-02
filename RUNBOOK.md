@@ -258,7 +258,7 @@ stateDiagram-v2
 - Jira, Confluence, or HubSpot connector fails with authentication/network error: Verify instance URI is reachable, allowlist static IPs if enabled, and verify `TF_VAR_jira_auth` / `TF_VAR_confluence_auth` / `TF_VAR_hubspot_auth`.
 - Slack connector fails with `INITIALIZING` state update error or `400`: Wait for initial BAP connection provisioning to reach `ACTIVE`, and ensure `entities` uses `["conversation", "message", "file"]`.
 - If permission failure persists after 15 minutes: Escalate with the **dwd**, **jira**, **confluence**, **slack**, or **hubspot** template to re-verify Client ID and scope entries.
-- `google_discovery_engine_assistant.default` fails with `400` / `409` (`Only one assistant per engine is allowed` / `Already Exists`): Provisioning a search engine with `SEARCH_ADD_ON_LLM` automatically creates `default_assistant`. Import it into state (`terraform import 'google_discovery_engine_assistant.default["<env>"]' projects/<PROJECT_ID>/locations/global/collections/default_collection/engines/<ENGINE_ID>/assistants/default_assistant`) and re-run `make plan-connectors && make apply-connectors`.
+- `google_discovery_engine_assistant.default` fails with `400` / `409` (`Only one assistant per engine is allowed` / `Already Exists`): Provisioning a search engine with `SEARCH_ADD_ON_LLM` automatically creates `default_assistant` on the backend. Re-run `make plan-connectors && make apply-connectors` — `make plan-connectors` automatically runs `scripts/adopt_assistant.py` before `terraform plan` to detect and import any backend-created `default_assistant` into state (using each environment's configured `location`) so the retry updates it cleanly with no manual `terraform import`.
 - **Workspace Actions report `ActionState: CREATING` or `ActionConfigured: False`**: Ensure `TF_VAR_workspace_oauth` (`client_id` and `client_secret`) is set in `.env.workspace` and run `python3 scripts/configure.py --sync-workspace-actions` (chained automatically in `make apply-connectors`).
 - **`make apply-connectors` fails during `--sync-workspace-actions` after Terraform apply succeeds**: `make apply-connectors` chains `terraform apply` and `python3 scripts/configure.py --sync-workspace-actions`, so any failed action-config PATCH or missing GCP access token causes `make apply-connectors` to exit non-zero even after Terraform resources are applied. This step is safely resumable: resolve the auth or API error and re-run `python3 scripts/configure.py --sync-workspace-actions` (or re-run `make apply-connectors`).
 - **Web Grounding missing in Web App / Canvas reports *"Google Search isn't available in this app"***: Ensure `google_discovery_engine_search_engine.engines` (`APP_TYPE_INTRANET`) configures `search_tier = "SEARCH_TIER_ENTERPRISE"` and `required_subscription_tier = "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT"` so `WidgetConfig.assistantSettings` is populated, and keep `assistant_web_grounding_type = "WEB_GROUNDING_TYPE_GOOGLE_SEARCH"` (note: `"WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH"` provides text-only grounding for strict ZDR/VPC-SC compliance and does not supply web images in Canvas slides).
@@ -293,7 +293,7 @@ stateDiagram-v2
    ```bash
    make licenses-dryrun
    ```
-3. Execute seat distribution from Cloud Billing Account pool to environment projects:
+3. Execute seat distribution from Cloud Billing Account pool to environment projects (`make licenses` automatically binds `default_user_store` auto-registration and writes `license_config_names` back to `terraform.tfvars`):
    ```bash
    make licenses
    ```
@@ -301,11 +301,7 @@ stateDiagram-v2
    ```bash
    make licenses-list
    ```
-5. **Close the declarative loop:** Emit the distributed license configuration names and add them to `terraform.tfvars`:
-   ```bash
-   python3 scripts/allocate_licenses.py --emit-tfvars
-   ```
-   Add the generated `license_config_names = { ... }` block to `terraform.tfvars` and run `make plan-connectors && make apply-connectors` to ensure `google_discovery_engine_user_store.default_license_config` is drift-free and managed by Terraform.
+5. **Reconcile Terraform state:** Run `make plan-connectors && make apply-connectors` so `google_discovery_engine_user_store.default_license_config` reconciles against the `license_config_names` automatically written to `terraform.tfvars` (you can still run `python3 scripts/allocate_licenses.py --emit-tfvars` to inspect the block manually).
 
 **Done when:**
 - `make licenses-list` shows `ACTIVE` state with the expected seat allocations for each environment.
@@ -321,8 +317,8 @@ stateDiagram-v2
 
 **Checklist:**
 - [ ] `make licenses-dryrun` passed preflight project verification and capacity checks
-- [ ] `make licenses` successfully distributed seats across environment projects
-- [ ] `license_config_names` added to `terraform.tfvars` and reconciled via `terraform apply`
+- [ ] `make licenses` distributed seats across environment projects, bound `default_user_store` auto-registration, and wrote `license_config_names` back to `terraform.tfvars`
+- [ ] Terraform state reconciled via `make plan-connectors && make apply-connectors`
 
 ---
 

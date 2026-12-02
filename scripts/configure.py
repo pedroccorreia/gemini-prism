@@ -329,6 +329,17 @@ VARIABLE_METADATA = {
         "required_roles": ["roles/oauthconfig.editor", "roles/serviceusage.serviceUsageAdmin"],
         "help_center_url": "https://docs.cloud.google.com/gemini/enterprise/docs/connectors/calendar",
     },
+    "workspace_admin_email": {
+        "name": "workspace_admin_email",
+        "title": "Google Workspace Admin Email",
+        "description": "Email address of a Google Workspace Administrator (required for People Directory connector)",
+        "connector": "people_directory",
+        "where_to_get": "Primary email address of a Google Workspace Super Admin or delegated admin user (e.g. admin@yourdomain.com).",
+        "admin_url": "https://admin.google.com/ac/users",
+        "lookup_command": "echo 'admin@<your-domain>'",
+        "required_roles": ["Google Workspace Super Admin"],
+        "help_center_url": "https://docs.cloud.google.com/gemini/enterprise/docs/connectors/people-directory",
+    },
 }
 
 
@@ -358,6 +369,17 @@ def is_placeholder(val):
     if any(p in s for p in ["0x1xxx", "example-customer", "example.com", "example.atlassian.net", "example.slack.com"]):
         return True
     return False
+
+
+def is_valid_workspace_admin_email(val):
+    """Return True if val is a non-placeholder Workspace admin email containing '@'."""
+    if is_placeholder(val):
+        return False
+    s = str(val).strip()
+    if "@" not in s:
+        return False
+    local_part, _, domain_part = s.partition("@")
+    return bool(local_part and domain_part)
 
 
 def _parse_flat_map(raw_map):
@@ -767,7 +789,27 @@ def audit_inputs(tfvars=None, planned_connectors=None, workdir="."):
                 "help_url": meta_hs_auth["help_center_url"],
             })
 
-    # 5. Workspace Actions OAuth variables if workspace actions enabled
+    # 5. People Directory variables if planned
+    if "people_directory" in planned_connectors:
+        admin_email = tfvars.get("workspace_admin_email")
+        meta_admin = VARIABLE_METADATA["workspace_admin_email"]
+        if not is_valid_workspace_admin_email(admin_email):
+            missing_variables.append({
+                "name": "workspace_admin_email",
+                "description": meta_admin["description"],
+                "connector": meta_admin["connector"],
+                "where_to_get": meta_admin["where_to_get"],
+                "admin_url": meta_admin["admin_url"],
+                "lookup_command": meta_admin["lookup_command"],
+                "required_roles": meta_admin["required_roles"],
+                "required_iam_roles": meta_admin["required_roles"],
+                "help_center_url": meta_admin["help_center_url"],
+                "help_url": meta_admin["help_center_url"],
+            })
+        else:
+            configured_variables["workspace_admin_email"] = str(admin_email).strip()
+
+    # 6. Workspace Actions OAuth variables if workspace actions enabled
     if is_workspace_actions_enabled(tfvars):
         has_ws_oauth = credentials.has_connector_credentials(workdir, "workspace", tfvars=tfvars)
         meta_ws_oauth = VARIABLE_METADATA["workspace_oauth"]
@@ -788,8 +830,9 @@ def audit_inputs(tfvars=None, planned_connectors=None, workdir="."):
             configured_variables["workspace_oauth"] = "********"
 
     # Add other configured variables from tfvars
+    missing_names = {m["name"] for m in missing_variables}
     for k, v in tfvars.items():
-        if k not in configured_variables and not is_placeholder(v):
+        if k not in configured_variables and k not in missing_names and not is_placeholder(v):
             if k not in ["jira_config", "confluence_config", "slack_config", "people_directory_config", "hubspot_config", "workspace_actions_config", "extra_data_store_ids"]:
                 configured_variables[k] = v
 
@@ -1560,6 +1603,8 @@ def enable_connectors(workdir=".", state_path=None, tfvars_path=None, json_outpu
     if "people_directory" in planned:
         if is_placeholder(tfvars.get("company_domain")) or is_placeholder(tfvars.get("workspace_customer_id")):
             errors.append("People Directory prerequisite missing: Workspace domain and customer ID must be configured.")
+        if not is_valid_workspace_admin_email(tfvars.get("workspace_admin_email")):
+            errors.append("People Directory prerequisite missing: 'workspace_admin_email' must be set to a valid Workspace admin email.")
 
     if "confluence" in planned:
         confluence_cfg = tfvars.get("confluence_config", {})

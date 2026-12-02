@@ -92,6 +92,7 @@ apply-governance:
 
 plan-connectors:
 	@mkdir -m 0700 -p .plans && chmod 0700 .plans
+	python3 scripts/adopt_assistant.py
 	(umask 077 && python3 scripts/credentials.py --with-token --exec -- terraform plan -input=false -out=.plans/connectors.tfplan) && chmod 0600 .plans/connectors.tfplan
 	python3 scripts/plan_guard.py .plans/connectors.tfplan
 

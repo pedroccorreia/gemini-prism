@@ -621,17 +621,13 @@ make test
    python3 scripts/allocate_licenses.py --discover
    ```
    Update `license_config_id` and `subscription_id` in `terraform.tfvars` and refresh `config/license_allocations.json` with `make plan-connectors && make apply-connectors`.
-2. Run preflight assertions and distribute seats to environment project numbers:
+2. Run preflight assertions and distribute seats to environment project numbers (`make licenses` automatically binds `default_user_store` auto-registration and writes `license_config_names` back to `terraform.tfvars`):
    ```bash
    make licenses-dryrun
    make licenses
    make licenses-list
    ```
-3. Close the declarative Terraform loop so `google_discovery_engine_user_store.default` binds the distributed license configs:
-   ```bash
-   python3 scripts/allocate_licenses.py --emit-tfvars
-   ```
-   Copy the output `license_config_names = { ... }` block into `terraform.tfvars`, then run:
+3. Reconcile Terraform state so `google_discovery_engine_user_store.default` tracks the written `license_config_names` block:
    ```bash
    make plan-connectors
    make apply-connectors
@@ -659,7 +655,7 @@ make test
 | `CRITICAL STATE MISMATCH: Local state contains foreign projects` | `terraform.tfstate` in the working directory belongs to a different `customer_id`. | **Never force-apply.** Move or back up the previous customer's `terraform.tfstate` and `terraform.tfvars` (or switch Terraform workspaces) before running `make status`. |
 | `google_cloud_identity_group.users: Error 403: Forbidden` | The user authenticated in `gcloud auth application-default login` lacks the Workspace **Groups Admin** role. | Grant **Groups Admin** to the operator in [admin.google.com/ac/roles](https://admin.google.com/ac/roles), re-run `gcloud auth application-default login`, and re-run `make apply-foundation`. |
 | `google_discovery_engine_data_connector: PERMISSION_DENIED` or `unauthorized_client` | Workspace Domain-Wide Delegation OAuth token propagation delay (typically 5–15 minutes) or missing scope. | Wait 5 minutes and retry `make apply-connectors`. If it persists past 15 minutes, run `make dwd-checklist` and verify the 21-digit `client_id` and all 12 scopes in [admin.google.com/ac/owl/domainwidedelegation](https://admin.google.com/ac/owl/domainwidedelegation). |
-| `google_discovery_engine_assistant.default: Error 400 / 409 (Only one assistant / Already Exists)` | Creating a search engine with `SEARCH_ADD_ON_LLM` automatically creates `default_assistant` on the backend. | Import the existing assistant into Terraform state:<br/>`terraform import 'google_discovery_engine_assistant.default["<env>"]' projects/<PROJECT_ID>/locations/global/collections/default_collection/engines/<ENGINE_ID>/assistants/default_assistant`<br/>Then re-run `make plan-connectors && make apply-connectors`. |
+| `google_discovery_engine_assistant.default: Error 400 / 409 (Only one assistant / Already Exists)` | Creating a search engine with `SEARCH_ADD_ON_LLM` automatically creates `default_assistant` on the backend. | Re-run `make plan-connectors && make apply-connectors`. `make plan-connectors` automatically runs `scripts/adopt_assistant.py` before `terraform plan` to detect and import any backend-created `default_assistant` into state (using each environment's configured `location`) with no manual `terraform import`. |
 | `verify.py` reports `[WARN] Connector (jira / confluence / slack / hubspot) ... Blocking: ALLOWLIST_STATIC_IP` | The target Jira/Confluence Cloud, Slack Enterprise Grid, or HubSpot tenant enforces IP allowlisting and is blocking Discovery Engine egress IPs. | Set `static_ip_enabled = true` in `jira_config` / `confluence_config` / `slack_config` / `hubspot_config` in `terraform.tfvars`, run `make plan-connectors && make apply-connectors`, inspect `static_ip_addresses` in the corresponding checklist, and allowlist those IPs in the tenant admin console. |
 | `google_discovery_engine_data_connector: Confluence OAuth Error / Refresh Token Expired` | Confluence 3LO app credentials invalid or missing `offline_access` scope. | Run `make confluence-checklist`, re-verify the 3LO app in Atlassian Developer Console with `offline_access`, and export via `TF_VAR_confluence_auth`. |
 | `google_discovery_engine_data_connector: HubSpot 401 / 403 UNAUTHORIZED` | HubSpot Service Key (`pat-ap1-...`) is missing, expired, or lacks required CRM read scopes. | Run `make hubspot-checklist`, verify the Service Key in [app.hubspot.com](https://app.hubspot.com) has `crm.objects.contacts.read`, `crm.objects.companies.read`, `crm.objects.deals.read`, and `crm.objects.owners.read`, and export `TF_VAR_hubspot_auth='{"service_key":"pat-ap1-..."}'`. |

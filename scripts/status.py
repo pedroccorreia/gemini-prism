@@ -728,17 +728,41 @@ def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check
     search_engines_output = state_outputs.get("search_engine_names", {}).get("value", {})
     assistants_output = state_outputs.get("assistant_names", {}).get("value", {})
 
-    # Collect provisioned connector keys from state if any optional connector is enabled
+    # Collect provisioned connector keys from state if any connector is enabled
     connector_keys = set()
-    if (enable_jira_connector or enable_confluence_connector or enable_slack_connector or enable_people_directory_connector or enable_hubspot_connector) and state:
+    if (
+        enable_connectors
+        or enable_jira_connector
+        or enable_confluence_connector
+        or enable_slack_connector
+        or enable_people_directory_connector
+        or enable_hubspot_connector
+    ) and state:
         for res in state.get("resources", []):
             if res.get("type") == "google_discovery_engine_data_connector":
                 for inst in res.get("instances", []):
-                    if inst.get("index_key"):
+                    if not inst.get("deposed") and inst.get("index_key"):
                         connector_keys.add(inst.get("index_key"))
         data_connectors_output = state_outputs.get("data_connector_names", {}).get("value", {})
         if isinstance(data_connectors_output, dict):
             connector_keys.update(data_connectors_output.keys())
+
+    # Check Workspace connector existence in state if enabled
+    workspace_connectors_present = True
+    if enable_connectors:
+        ws_connectors = tfvars.get("workspace_connectors") or [
+            "google_mail",
+            "google_calendar",
+            "google_drive",
+            "google_chat",
+        ]
+        for env in environments:
+            for conn in ws_connectors:
+                if f"{env}-{conn}" not in connector_keys:
+                    workspace_connectors_present = False
+                    break
+            if not workspace_connectors_present:
+                break
 
     # Check Jira connector existence in state if enabled
     jira_connectors_present = True
@@ -780,16 +804,40 @@ def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check
                 hubspot_connectors_present = False
                 break
 
-    stage3_complete = (
+    engines_present = (
         bool(search_engines_output) and
-        all(env in search_engines_output for env in environments) and
+        all(env in search_engines_output for env in environments)
+    )
+    assistants_present = (
         bool(assistants_output) and
-        all(env in assistants_output for env in environments) and
+        all(env in assistants_output for env in environments)
+    )
+    all_connectors_present = (
+        workspace_connectors_present and
         jira_connectors_present and
         confluence_connectors_present and
         slack_connectors_present and
         people_directory_connectors_present and
         hubspot_connectors_present
+    )
+
+    if engines_present and all_connectors_present and not assistants_present:
+        return {
+            "phase": 3,
+            "phase_name": "assistant_adoption",
+            "owner": "agent",
+            "blockers": [
+                "Search engine present in state, default_assistant missing — run 'make plan-connectors && make apply-connectors' to adopt default_assistant"
+            ],
+            "next_action": "make plan-connectors && make apply-connectors",
+            "handoff_template": None,
+            "exit_code": 0
+        }
+
+    stage3_complete = (
+        engines_present and
+        assistants_present and
+        all_connectors_present
     )
 
     if not stage3_complete:
@@ -1087,7 +1135,7 @@ def print_people_directory_checklist():
             env: {
                 "project_id": f"{tfvars.get('project_id_prefix', '')}{tfvars.get('customer_id', 'customer')}-{env}",
                 "collection_id": people_cfg.get("collection_id", "people-directory-collection"),
-                "data_source": people_cfg.get("data_source", "google_people_directory"),
+                "data_source": people_cfg.get("data_source") or "native_cloud_identity",
                 "sync_mode": people_cfg.get("sync_mode", "INCREMENTAL"),
                 "refresh_interval": people_cfg.get("refresh_interval", "86400s"),
                 "entities": people_cfg.get("entities", ["user_profile", "job_architecture", "reporting_hierarchy", "location_contact", "custom_attributes"]),

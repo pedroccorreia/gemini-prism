@@ -55,9 +55,16 @@ Prism unifies disparate enterprise knowledge systems into **Google Gemini Enterp
 
 ## Creating These Issues on GitHub
 
-To publish these feature requests directly to GitHub issues on `pedroccorreia/gemini-prism`:
+The issue creation script defaults to **dry-run mode** and prints what would be created without contacting GitHub. Pass `--publish` to actually create issues on `pedroccorreia/gemini-prism`:
 
 ```bash
-# Run the automated issue creation script
+# Dry-run (default — prints issue titles, labels, and body files without publishing)
 bash scripts/create_github_issues.sh
+
+# Publish all planned issues to GitHub (requires `gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN`)
+bash scripts/create_github_issues.sh --publish
+
+# Dry-run or publish a single issue by key (e.g., 05)
+bash scripts/create_github_issues.sh 05
+bash scripts/create_github_issues.sh --publish 05
 ```

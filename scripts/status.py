@@ -167,7 +167,10 @@ def parse_state(state_path):
         return None
     try:
         with open(state_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            if not isinstance(data, dict):
+                return {"_error": f"expected JSON object, got {type(data).__name__}"}
+            return data
     except Exception as e:
         return {"_error": str(e)}
 
@@ -231,7 +234,7 @@ def _enrich_stage0_interactive(status_dict):
     return status_dict
 
 
-def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check=False, skip_tools_check=False, deep=False):
+def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check=False, skip_tools_check=False):
     """
     Core phase detection and health assessment logic.
     """
@@ -335,7 +338,18 @@ def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check
     actual_state_path = state_path or os.path.join(workdir, "terraform.tfstate")
     state = parse_state(actual_state_path)
 
-    if state and "_error" not in state:
+    if isinstance(state, dict) and "_error" in state:
+        return {
+            "phase": 0,
+            "phase_name": PHASES[0],
+            "owner": "human",
+            "blockers": [f"CRITICAL STATE CORRUPTION: Unable to parse {actual_state_path}: {state['_error']}"],
+            "next_action": "Do NOT apply. Repair or restore terraform.tfstate from backup before proceeding (see RUNBOOK.md §State Safety)",
+            "handoff_template": "state_mismatch",
+            "exit_code": 1
+        }
+
+    if state:
         state_project_ids = set()
         for res in state.get("resources", []):
             if res.get("type") == "google_project":
@@ -361,7 +375,7 @@ def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check
             }
 
     # 5. Stage 1 Foundation outputs check
-    state_outputs = state.get("outputs", {}) if state and "_error" not in state else {}
+    state_outputs = state.get("outputs", {}) if state else {}
     project_ids_output = state_outputs.get("project_ids", {}).get("value", {})
 
     stage1_complete = (
@@ -717,7 +731,7 @@ def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check
 
     # Collect provisioned connector keys from state if any optional connector is enabled
     connector_keys = set()
-    if (enable_jira_connector or enable_confluence_connector or enable_slack_connector or enable_people_directory_connector or enable_hubspot_connector) and state and "_error" not in state:
+    if (enable_jira_connector or enable_confluence_connector or enable_slack_connector or enable_people_directory_connector or enable_hubspot_connector) and state:
         for res in state.get("resources", []):
             if res.get("type") == "google_discovery_engine_data_connector":
                 for inst in res.get("instances", []):
@@ -1273,7 +1287,6 @@ def main():
     parser.add_argument("--people-directory-checklist", action="store_true", help="Print Google People Directory connector onboarding checklist.")
     parser.add_argument("--hubspot-checklist", action="store_true", help="Print HubSpot CRM connector onboarding checklist.")
     parser.add_argument("--geap-checklist", action="store_true", help="Print GEAP Agent Governance Foundation readiness & Day-2 handoff manifest.")
-    parser.add_argument("--deep", action="store_true", help="Perform deep drift check via terraform plan.")
     parser.add_argument("--workdir", default=".", help="Root directory of the Terraform repository.")
     parser.add_argument("--state-file", help="Path to terraform.tfstate override (for test fixtures).")
     parser.add_argument("--tfvars-file", help="Path to terraform.tfvars override (for test fixtures).")
@@ -1320,8 +1333,7 @@ def main():
         state_path=args.state_file,
         tfvars_path=args.tfvars_file,
         skip_auth_check=args.skip_auth_check,
-        skip_tools_check=args.skip_tools_check,
-        deep=args.deep
+        skip_tools_check=args.skip_tools_check
     )
 
     if "geap_governance_mode" not in status_data:

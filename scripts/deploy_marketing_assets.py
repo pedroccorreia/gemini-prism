@@ -37,6 +37,37 @@ import scripts.package_marketing_assets as packager
 API_BASE = "https://discoveryengine.googleapis.com/v1alpha"
 UPLOAD_BASE = "https://discoveryengine.googleapis.com/upload/v1alpha"
 DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
+
+
+def _api_base() -> str:
+    """Resolve Discovery Engine v1alpha base URL, honoring testability seam env var."""
+    base = os.environ.get("PRISM_DISCOVERYENGINE_BASE_URL", "").strip()
+    if base:
+        return f"{base.rstrip('/')}/v1alpha"
+    return API_BASE
+
+
+def _upload_base() -> str:
+    """Resolve Discovery Engine upload v1alpha base URL, honoring testability seam env vars."""
+    upload_base = os.environ.get("PRISM_UPLOAD_BASE_URL", "").strip()
+    if upload_base:
+        return upload_base.rstrip("/")
+    base = os.environ.get("PRISM_DISCOVERYENGINE_BASE_URL", "").strip()
+    if base:
+        return f"{base.rstrip('/')}/upload/v1alpha"
+    return UPLOAD_BASE
+
+
+def _http_timeout(default: float = DEFAULT_HTTP_TIMEOUT_SECONDS) -> float:
+    """Resolve HTTP timeout in seconds, honoring PRISM_HTTP_TIMEOUT_SECONDS when set."""
+    raw = os.environ.get("PRISM_HTTP_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return default
 
 
 def get_access_token() -> str:
@@ -64,9 +95,10 @@ def api_request(
     payload: Optional[Dict[str, Any]] = None,
     raw_bytes: Optional[bytes] = None,
     extra_headers: Optional[Dict[str, str]] = None,
-    timeout: int = 60,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Execute an authenticated HTTP request against Discovery Engine v1alpha."""
+    resolved_timeout = _http_timeout() if timeout is None else timeout
     headers = {
         "Authorization": f"Bearer {token}",
         "x-goog-user-project": quota_project,
@@ -83,12 +115,21 @@ def api_request(
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=resolved_timeout) as resp:
             body = resp.read().decode("utf-8")
             return json.loads(body) if body.strip() else {}
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code} on {method} {url}: {err_body}") from exc
+
+
+def _normalize_project_segment(resource_name: str, project_id: str, project_number: str) -> str:
+    """Normalize a leading projects/{project_id}/... segment to projects/{project_number}/..."""
+    parts = resource_name.split("/")
+    if len(parts) >= 2 and parts[0] == "projects" and parts[1] == project_id:
+        parts[1] = project_number
+        return "/".join(parts)
+    return resource_name
 
 
 def discover_environment(
@@ -98,8 +139,9 @@ def discover_environment(
     engine_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Discover engine metadata, federated data stores, and active data connectors."""
+    api_base = _api_base()
     engines_url = (
-        f"{API_BASE}/projects/{project}/locations/{location}"
+        f"{api_base}/projects/{project}/locations/{location}"
         f"/collections/default_collection/engines"
     )
     engines_resp = api_request("GET", engines_url, token, project)
@@ -130,9 +172,46 @@ def discover_environment(
     project_number = parts[1]
     resolved_engine_id = parts[-1]
 
-    # Map relevant federated data stores attached to the engine
+    # Discover active data connectors across collections FIRST so each dataStore resolves
+    # to its real connector collection path instead of hardcoding default_collection.
+    cols_url = f"{api_base}/projects/{project_number}/locations/{location}/collections"
+    cols_resp = api_request("GET", cols_url, token, project)
+    connectors_by_source: Dict[str, str] = {}
+    ds_resource_by_id: Dict[str, str] = {}
+    collection_names_by_id: Dict[str, str] = {}
+    for col in cols_resp.get("collections", []):
+        col_name = col.get("name", "")
+        if not col_name or col_name.endswith("/default_collection"):
+            continue
+        norm_col_name = _normalize_project_segment(col_name, project, project_number)
+        col_id = norm_col_name.split("/")[-1]
+        collection_names_by_id[col_id] = norm_col_name
+        try:
+            dc = api_request("GET", f"{api_base}/{col_name}/dataConnector", token, project)
+            ds_source = dc.get("dataSource", "")
+            dc_name = dc.get("name", "")
+            if ds_source and dc_name:
+                connectors_by_source[ds_source] = dc_name
+            for entity in dc.get("entities", []):
+                if not isinstance(entity, dict):
+                    continue
+                entity_ds = entity.get("dataStore", "")
+                if not entity_ds:
+                    continue
+                if "/dataStores/" in entity_ds:
+                    entity_ds_id = entity_ds.split("/dataStores/")[-1]
+                    ds_resource_by_id[entity_ds_id] = _normalize_project_segment(
+                        entity_ds, project, project_number
+                    )
+                else:
+                    ds_resource_by_id[entity_ds] = f"{norm_col_name}/dataStores/{entity_ds}"
+        except RuntimeError:
+            continue
+
+    # Map relevant federated data stores attached to the engine using real connector collections
     ds_ids = selected_engine.get("dataStoreIds", [])
     preferred_prefixes = ("drive-collection", "google-drive", "confluence", "slack", "hubspot", "jira")
+    sorted_col_ids = sorted(collection_names_by_id.keys(), key=len, reverse=True)
     matched_ds_specs = []
     for ds_id in ds_ids:
         if any(ds_id.startswith(pref) for pref in preferred_prefixes):
@@ -141,39 +220,26 @@ def discover_environment(
                 ds_id.endswith(suffix)
                 for suffix in ("_google_drive", "_page", "_space", "_message", "_file")
             ):
-                matched_ds_specs.append(
-                    {
-                        "dataStore": (
-                            f"projects/{project_number}/locations/{location}"
-                            f"/collections/default_collection/dataStores/{ds_id}"
-                        )
-                    }
-                )
+                resolved_ds = ds_resource_by_id.get(ds_id)
+                if not resolved_ds:
+                    for col_id in sorted_col_ids:
+                        if ds_id == col_id or ds_id.startswith(f"{col_id}_"):
+                            resolved_ds = f"{collection_names_by_id[col_id]}/dataStores/{ds_id}"
+                            break
+                if not resolved_ds:
+                    resolved_ds = (
+                        f"projects/{project_number}/locations/{location}"
+                        f"/collections/default_collection/dataStores/{ds_id}"
+                    )
+                matched_ds_specs.append({"dataStore": resolved_ds})
     matched_ds_specs = matched_ds_specs[:8]
-
-    # Discover active data connectors across collections
-    cols_url = f"{API_BASE}/projects/{project_number}/locations/{location}/collections"
-    cols_resp = api_request("GET", cols_url, token, project)
-    connectors_by_source: Dict[str, str] = {}
-    for col in cols_resp.get("collections", []):
-        col_name = col.get("name", "")
-        if col_name.endswith("/default_collection"):
-            continue
-        try:
-            dc = api_request("GET", f"{API_BASE}/{col_name}/dataConnector", token, project)
-            ds_source = dc.get("dataSource", "")
-            dc_name = dc.get("name", "")
-            if ds_source and dc_name:
-                connectors_by_source[ds_source] = dc_name
-        except RuntimeError:
-            continue
 
     # Auto-detect enabled Gemini text models from default_search_widget_config if available
     enabled_models: List[str] = []
     try:
         wc = api_request(
             "GET",
-            f"{API_BASE}/{engine_name}/widgetConfigs/default_search_widget_config",
+            f"{api_base}/{engine_name}/widgetConfigs/default_search_widget_config",
             token,
             project,
         )
@@ -200,7 +266,7 @@ def discover_environment(
 
 def list_existing_agents(assistant_name: str, token: str, quota_project: str) -> List[Dict[str, Any]]:
     """List all agents currently registered under the target assistant."""
-    resp = api_request("GET", f"{API_BASE}/{assistant_name}/agents", token, quota_project)
+    resp = api_request("GET", f"{_api_base()}/{assistant_name}/agents", token, quota_project)
     return resp.get("agents", [])
 
 
@@ -217,58 +283,52 @@ def _publish_and_enable_agent(
     quota_project: str,
 ) -> Tuple[Dict[str, Any], Optional[str]]:
     """Publish active revision and transition PRIVATE -> DISABLED -> ENABLED when shared."""
-    publish_note: Optional[str] = None
-    try:
-        api_request(
-            "POST",
-            f"{API_BASE}/{agent_name}:publish",
-            token,
-            quota_project,
-            payload={},
-        )
-    except RuntimeError as exc:
-        publish_note = str(exc)
+    api_base = _api_base()
+    api_request(
+        "POST",
+        f"{api_base}/{agent_name}:publish",
+        token,
+        quota_project,
+        payload={},
+    )
 
-    current = api_request("GET", f"{API_BASE}/{agent_name}", token, quota_project)
+    current = api_request("GET", f"{api_base}/{agent_name}", token, quota_project)
     if sharing_scope != "PRIVATE":
         if current.get("state") == "PRIVATE":
-            try:
-                current = api_request(
-                    "POST",
-                    f"{API_BASE}/{agent_name}:requestAgentReview",
-                    token,
-                    quota_project,
-                )
-            except RuntimeError as exc:
-                publish_note = publish_note or str(exc)
+            current = api_request(
+                "POST",
+                f"{api_base}/{agent_name}:requestAgentReview",
+                token,
+                quota_project,
+            )
         if current.get("state") in ("DISABLED", "SUSPENDED"):
-            try:
-                current = api_request(
-                    "POST",
-                    f"{API_BASE}/{agent_name}:enableAgent",
-                    token,
-                    quota_project,
-                )
-            except RuntimeError as exc:
-                publish_note = publish_note or str(exc)
+            current = api_request(
+                "POST",
+                f"{api_base}/{agent_name}:enableAgent",
+                token,
+                quota_project,
+            )
         if current.get("sharingConfig", {}).get("scope") != sharing_scope:
             mask = urllib.parse.urlencode({"updateMask": "sharingConfig"})
-            try:
-                current = api_request(
-                    "PATCH",
-                    f"{API_BASE}/{agent_name}?{mask}",
-                    token,
-                    quota_project,
-                    payload={
-                        "name": agent_name,
-                        "sharingConfig": {"scope": sharing_scope},
-                    },
-                )
-            except RuntimeError as exc:
-                publish_note = publish_note or str(exc)
-        current = api_request("GET", f"{API_BASE}/{agent_name}", token, quota_project)
+            current = api_request(
+                "PATCH",
+                f"{api_base}/{agent_name}?{mask}",
+                token,
+                quota_project,
+                payload={
+                    "name": agent_name,
+                    "sharingConfig": {"scope": sharing_scope},
+                },
+            )
+        current = api_request("GET", f"{api_base}/{agent_name}", token, quota_project)
+        final_state = current.get("state")
+        if final_state != "ENABLED":
+            raise RuntimeError(
+                f"Agent '{agent_name}' did not reach ENABLED state for sharing scope "
+                f"'{sharing_scope}' (actual state: {final_state!r})."
+            )
 
-    return current, publish_note
+    return current, None
 
 
 def deploy_shared_skill(
@@ -305,13 +365,14 @@ def deploy_shared_skill(
         },
     }
 
+    api_base = _api_base()
     if existing:
         agent_name = existing["name"]
         action = "UPDATED"
     else:
         created = api_request(
             "POST",
-            f"{API_BASE}/{assistant_name}/agents",
+            f"{api_base}/{assistant_name}/agents",
             token,
             quota_project,
             payload=agent_payload,
@@ -323,7 +384,7 @@ def deploy_shared_skill(
     with open(skill_manifest["zip_path"], "rb") as zf:
         zip_bytes = zf.read()
 
-    upload_url = f"{UPLOAD_BASE}/{agent_name}/files:upload"
+    upload_url = f"{_upload_base()}/{agent_name}/files:upload"
     upload_resp = api_request(
         "POST",
         upload_url,
@@ -335,14 +396,14 @@ def deploy_shared_skill(
             "X-Goog-Upload-File-Name": os.path.basename(skill_manifest["zip_path"]),
             "Content-Type": "application/zip",
         },
-        timeout=90,
+        timeout=_http_timeout(90.0),
     )
 
     # Restore human-friendly displayName & sharingConfig after ZIP extraction
     mask = urllib.parse.urlencode({"updateMask": "displayName,description,sharingConfig"})
     api_request(
         "PATCH",
-        f"{API_BASE}/{agent_name}?{mask}",
+        f"{api_base}/{agent_name}?{mask}",
         token,
         quota_project,
         payload={
@@ -639,6 +700,7 @@ def deploy_workflow_agent(
         None,
     )
 
+    api_base = _api_base()
     if existing:
         agent_name = existing["name"]
         payload["name"] = agent_name
@@ -652,7 +714,7 @@ def deploy_workflow_agent(
         )
         api_request(
             "PATCH",
-            f"{API_BASE}/{agent_name}?{mask}",
+            f"{api_base}/{agent_name}?{mask}",
             token,
             quota_project,
             payload=payload,
@@ -661,7 +723,7 @@ def deploy_workflow_agent(
     else:
         created = api_request(
             "POST",
-            f"{API_BASE}/{assistant_name}/agents",
+            f"{api_base}/{assistant_name}/agents",
             token,
             quota_project,
             payload=payload,

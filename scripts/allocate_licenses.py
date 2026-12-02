@@ -30,6 +30,25 @@ def get_access_token():
     sys.exit(1)
 
 
+def _http_timeout():
+    raw = os.environ.get("PRISM_HTTP_TIMEOUT_SECONDS", "").strip()
+    return float(raw) if raw else 30.0
+
+
+def _discovery_engine_base_url():
+    override = os.environ.get("PRISM_DISCOVERYENGINE_BASE_URL", "").strip()
+    if override:
+        return override.rstrip("/")
+    return "https://discoveryengine.googleapis.com"
+
+
+def _crm_base_url():
+    override = os.environ.get("PRISM_CRM_BASE_URL", "").strip()
+    if override:
+        return override.rstrip("/")
+    return "https://cloudresourcemanager.googleapis.com"
+
+
 def make_request(url, method="GET", body=None, token=None, project_id=None, max_retries=5, backoff_factor=1.5):
     """
     Execute REST API request to Google Cloud APIs with exponential backoff on transient errors.
@@ -48,7 +67,7 @@ def make_request(url, method="GET", body=None, token=None, project_id=None, max_
         attempt += 1
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req) as resp:
+            with urllib.request.urlopen(req, timeout=_http_timeout()) as resp:
                 content = resp.read().decode("utf-8")
                 return json.loads(content) if content else {}
         except urllib.error.HTTPError as e:
@@ -78,7 +97,7 @@ def poll_operation(operation_name, token, central_project=None, timeout_sec=180,
     """
     Poll a Google Cloud Discovery Engine long-running operation until completion.
     """
-    url = f"https://discoveryengine.googleapis.com/v1beta/{operation_name}"
+    url = f"{_discovery_engine_base_url()}/v1beta/{operation_name}"
     elapsed = 0
     print(f"  • Polling operation {operation_name}...")
 
@@ -99,20 +118,20 @@ def poll_operation(operation_name, token, central_project=None, timeout_sec=180,
 
 def get_license_configs(project_id, location, token):
     """Fetch all licenseConfigs for the given project."""
-    url = f"https://discoveryengine.googleapis.com/v1beta/projects/{project_id}/locations/{location}/licenseConfigs"
+    url = f"{_discovery_engine_base_url()}/v1beta/projects/{project_id}/locations/{location}/licenseConfigs"
     res = make_request(url, token=token, project_id=project_id)
     return res.get("licenseConfigs", [])
 
 
 def get_billing_account_license_config(billing_account, license_config_id, token, central_project):
     """Fetch details of the Billing Account level license config."""
-    url = f"https://discoveryengine.googleapis.com/v1alpha/billingAccounts/{billing_account}/billingAccountLicenseConfigs/{license_config_id}"
+    url = f"{_discovery_engine_base_url()}/v1alpha/billingAccounts/{billing_account}/billingAccountLicenseConfigs/{license_config_id}"
     return make_request(url, token=token, project_id=central_project)
 
 
 def get_project_metadata(project_id, token):
     """Query Cloud Resource Manager API to retrieve project number and status."""
-    url = f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}"
+    url = f"{_crm_base_url()}/v1/projects/{project_id}"
     return make_request(url, token=token)
 
 
@@ -321,7 +340,7 @@ def emit_tfvars(allocations, location, token):
 
 def distribute_license_config(billing_account, license_config_id, project_number, seat_count, token, central_project, location="global", dry_run=False, target_license_config_id=None):
     """Distribute licenseConfig seats from Billing Account level to target GCP project number with retry/backoff."""
-    url = f"https://discoveryengine.googleapis.com/v1alpha/billingAccounts/{billing_account}/billingAccountLicenseConfigs/{license_config_id}:distributeLicenseConfig"
+    url = f"{_discovery_engine_base_url()}/v1alpha/billingAccounts/{billing_account}/billingAccountLicenseConfigs/{license_config_id}:distributeLicenseConfig"
     payload = {
         "projectNumber": str(project_number),
         "location": location,
@@ -346,7 +365,7 @@ def distribute_license_config(billing_account, license_config_id, project_number
 
 def configure_auto_register(target_project_id, location, full_license_config_name, token, seat_count=None, dry_run=False):
     """Configure default_user_store on target project to enable automatic license registration on user login."""
-    url = f"https://discoveryengine.googleapis.com/v1beta/projects/{target_project_id}/locations/{location}/userStores/default_user_store?updateMask=defaultLicenseConfig,enableLicenseAutoRegister,enableExpiredLicenseAutoUpdate"
+    url = f"{_discovery_engine_base_url()}/v1beta/projects/{target_project_id}/locations/{location}/userStores/default_user_store?updateMask=defaultLicenseConfig,enableLicenseAutoRegister,enableExpiredLicenseAutoUpdate"
     payload = {
         "defaultLicenseConfig": full_license_config_name,
         "enableLicenseAutoRegister": True,
@@ -404,7 +423,7 @@ def validate_required_params(billing_account, license_config_id, project_id):
 
 def discover_billing_subscriptions(billing_account, central_project, token, json_output=False):
     """Discover all billingAccountLicenseConfigs on a Billing Account via v1alpha."""
-    url = f"https://discoveryengine.googleapis.com/v1alpha/billingAccounts/{billing_account}/billingAccountLicenseConfigs"
+    url = f"{_discovery_engine_base_url()}/v1alpha/billingAccounts/{billing_account}/billingAccountLicenseConfigs"
     res = make_request(url, token=token, project_id=central_project)
     cfgs = res.get("billingAccountLicenseConfigs", [])
     if json_output:
@@ -620,7 +639,7 @@ def main():
                 mode_label = f"{args.retract_count} seat(s)" if is_partial else "all seats"
                 print(f"  • Retracting {mode_label} from {t_proj} ({full_cfg_name.split('/')[-1]})...")
                 if not args.dry_run:
-                    retract_url = f"https://discoveryengine.googleapis.com/v1alpha/billingAccounts/{billing_account}/billingAccountLicenseConfigs/{license_config_id}:retractLicenseConfig"
+                    retract_url = f"{_discovery_engine_base_url()}/v1alpha/billingAccounts/{billing_account}/billingAccountLicenseConfigs/{license_config_id}:retractLicenseConfig"
                     retract_body = {"licenseConfig": full_cfg_name, "fullRetract": not is_partial}
                     if is_partial:
                         retract_body["retractLicenseCount"] = str(args.retract_count)

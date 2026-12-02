@@ -94,6 +94,55 @@ def get_access_token():
     sys.exit(1)
 
 
+TRANSIENT_STATES = {"CREATING", "INITIALIZING", "STATE_CREATING", "UPDATING"}
+
+
+class CheckResult(tuple):
+    """3-tuple (component, status, details) with optional raw connector state metadata."""
+
+    def __new__(cls, component, status, details, raw_state=None, action_state=None):
+        obj = super().__new__(cls, (component, status, details))
+        obj.raw_state = raw_state
+        obj.action_state = action_state
+        return obj
+
+
+def _http_timeout():
+    raw = os.environ.get("PRISM_HTTP_TIMEOUT_SECONDS", "").strip()
+    return float(raw) if raw else 30.0
+
+
+def _discovery_engine_base_url(location="global"):
+    override = os.environ.get("PRISM_DISCOVERYENGINE_BASE_URL", "").strip()
+    if override:
+        return override.rstrip("/")
+    return f"https://{discovery_engine_host(location)}"
+
+
+def _is_transient_check(check_entry):
+    return (
+        check_entry.get("status") in TRANSIENT_STATES
+        or check_entry.get("raw_state") in TRANSIENT_STATES
+        or check_entry.get("action_state") in TRANSIENT_STATES
+    )
+
+
+def _is_transient_tuple(check):
+    return (
+        check[1] in TRANSIENT_STATES
+        or getattr(check, "raw_state", None) in TRANSIENT_STATES
+        or getattr(check, "action_state", None) in TRANSIENT_STATES
+    )
+
+
+def _pending_label(check_entry):
+    if check_entry.get("raw_state") in TRANSIENT_STATES:
+        return check_entry["raw_state"]
+    if check_entry.get("action_state") in TRANSIENT_STATES:
+        return f"action:{check_entry['action_state']}"
+    return check_entry["status"]
+
+
 def make_request(url, method="GET", body=None, token=None, project_id=None):
     """Execute REST API request to Google Cloud APIs."""
     headers = {
@@ -107,7 +156,7 @@ def make_request(url, method="GET", body=None, token=None, project_id=None):
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
 
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=_http_timeout()) as resp:
             content = resp.read().decode("utf-8")
             return json.loads(content) if content else {}
     except urllib.error.HTTPError as e:
@@ -122,7 +171,8 @@ WORKSPACE_CONNECTOR_SOURCES = {"google_mail", "google_calendar", "google_drive",
 
 def check_data_connectors(project_id, location, token):
     """Check status of federated data connectors and BAP action configurations."""
-    url = f"https://discoveryengine.googleapis.com/v1alpha/projects/{project_id}/locations/{location}/collections"
+    base_url = _discovery_engine_base_url()
+    url = f"{base_url}/v1alpha/projects/{project_id}/locations/{location}/collections"
     cols = make_request(url, token=token, project_id=project_id)
     if "_error" in cols:
         return [("Collections", "ERROR", f"HTTP {cols['_error']}: {cols['_message']}")]
@@ -137,7 +187,7 @@ def check_data_connectors(project_id, location, token):
     for col in collections:
         col_name = col.get("name", "")
         col_id = col_name.split("/")[-1]
-        c_url = f"https://discoveryengine.googleapis.com/v1alpha/{col_name}/dataConnector"
+        c_url = f"{base_url}/v1alpha/{col_name}/dataConnector"
         c_res = make_request(c_url, token=token, project_id=project_id)
         if "_error" in c_res:
             continue
@@ -184,7 +234,13 @@ def check_data_connectors(project_id, location, token):
         elif blocking_reasons or state in ("PAUSED", "INITIALIZING") or ("ACTIONS" in connector_modes and (not is_action_configured or action_state != "ACTIVE")):
             status = "WARN"
 
-        results.append((f"Connector ({data_source})", status, ", ".join(details_parts)))
+        results.append(CheckResult(
+            f"Connector ({data_source})",
+            status,
+            ", ".join(details_parts),
+            raw_state=state,
+            action_state=action_state,
+        ))
 
     if not found_connectors:
         results.append(("Data Connectors", "WARN", "No active data connectors found (enable_connectors, enable_jira_connector, enable_confluence_connector, enable_slack_connector, enable_people_directory_connector, or enable_hubspot_connector may be false)"))
@@ -202,8 +258,8 @@ def discovery_engine_host(location="global"):
 
 def check_search_engine(project_id, location, token):
     """Check search engine configuration, tier, and subscription tier."""
-    host = discovery_engine_host(location)
-    url = f"https://{host}/v1alpha/projects/{project_id}/locations/{location}/collections/default_collection/engines"
+    base_url = _discovery_engine_base_url(location)
+    url = f"{base_url}/v1alpha/projects/{project_id}/locations/{location}/collections/default_collection/engines"
     res = make_request(url, token=token, project_id=project_id)
     if "_error" in res:
         return [("Search Engine", "ERROR", f"HTTP {res['_error']}: {res['_message']}")]
@@ -259,8 +315,8 @@ def check_search_engine(project_id, location, token):
 
 def check_assistant(project_id, location, token):
     """Check governed assistant configuration and WidgetConfig web grounding parity."""
-    host = discovery_engine_host(location)
-    url = f"https://{host}/v1alpha/projects/{project_id}/locations/{location}/collections/default_collection/engines"
+    base_url = _discovery_engine_base_url(location)
+    url = f"{base_url}/v1alpha/projects/{project_id}/locations/{location}/collections/default_collection/engines"
     engines_res = make_request(url, token=token, project_id=project_id)
     if "_error" in engines_res or not engines_res.get("engines"):
         return [("Assistant", "SKIPPED", "No search engine available")]
@@ -268,7 +324,7 @@ def check_assistant(project_id, location, token):
     results = []
     for eng in engines_res.get("engines", []):
         eng_name = eng.get("name")
-        a_url = f"https://{host}/v1alpha/{eng_name}/assistants/default_assistant"
+        a_url = f"{base_url}/v1alpha/{eng_name}/assistants/default_assistant"
         a_res = make_request(a_url, token=token, project_id=project_id)
         if "_error" in a_res:
             results.append(("Assistant (default_assistant)", "WARN", f"Not found or inaccessible (HTTP {a_res['_error']})"))
@@ -283,7 +339,7 @@ def check_assistant(project_id, location, token):
             if isinstance(ti, dict) and ti.get("toolName")
         ]
 
-        w_url = f"https://{host}/v1alpha/{eng_name}/widgetConfigs/default_search_widget_config"
+        w_url = f"{base_url}/v1alpha/{eng_name}/widgetConfigs/default_search_widget_config"
         w_res = make_request(w_url, token=token, project_id=project_id)
         assistant_settings = w_res.get("assistantSettings") if isinstance(w_res, dict) and "_error" not in w_res else None
         widget_grounding_enabled = bool(
@@ -315,7 +371,7 @@ def check_assistant(project_id, location, token):
 
 def check_user_store(project_id, location, token):
     """Check default_user_store auto-registration settings."""
-    url = f"https://discoveryengine.googleapis.com/v1beta/projects/{project_id}/locations/{location}/userStores/default_user_store"
+    url = f"{_discovery_engine_base_url()}/v1beta/projects/{project_id}/locations/{location}/userStores/default_user_store"
     res = make_request(url, token=token, project_id=project_id)
     if "_error" in res:
         return [("User Store", "ERROR", f"HTTP {res['_error']}: {res['_message']}")]
@@ -330,23 +386,35 @@ def check_user_store(project_id, location, token):
     return [("User Store (default_user_store)", status, details)]
 
 
-def check_license_configs(project_id, location, token):
+def check_license_configs(project_id, location, token, expected_seats=None):
     """Check project-level license configurations."""
-    url = f"https://discoveryengine.googleapis.com/v1beta/projects/{project_id}/locations/{location}/licenseConfigs"
+    url = f"{_discovery_engine_base_url()}/v1beta/projects/{project_id}/locations/{location}/licenseConfigs"
     res = make_request(url, token=token, project_id=project_id)
     if "_error" in res:
         return [("License Configs", "ERROR", f"HTTP {res['_error']}: {res['_message']}")]
 
     cfgs = res.get("licenseConfigs", [])
+    expected = int(expected_seats) if expected_seats is not None else 0
     if not cfgs:
+        if expected > 0:
+            return [("License Configs", "ERROR", f"Expected >= {expected} active seat(s), found 0")]
         return [("License Configs", "WARN", "No distributed license configs found for this project")]
 
     results = []
+    allocated = 0
     for c in cfgs:
         cfg_name = c.get("name", "").split("/")[-1]
         state = c.get("state", "UNKNOWN")
         seats = c.get("licenseCount", "0")
         results.append((f"License Config ({cfg_name})", state, f"Seats: {seats}"))
+        if state in ("ACTIVE", "STATE_ACTIVE") and not c.get("freeTrial"):
+            try:
+                allocated += int(seats)
+            except (TypeError, ValueError):
+                pass
+
+    if expected > 0 and allocated < expected:
+        results.append(("License Seats", "ERROR", f"Expected >= {expected} active seat(s), found {allocated}"))
     return results
 
 
@@ -419,7 +487,7 @@ def print_row(component, status, details):
 def verify_project(project_id, location, token, expected_seats=None, silent=False, geap_governance_mode="none"):
     all_checks = []
     all_checks.extend(check_user_store(project_id, location, token))
-    all_checks.extend(check_license_configs(project_id, location, token))
+    all_checks.extend(check_license_configs(project_id, location, token, expected_seats=expected_seats))
     all_checks.extend(check_data_connectors(project_id, location, token))
     all_checks.extend(check_search_engine(project_id, location, token))
     all_checks.extend(check_assistant(project_id, location, token))
@@ -427,10 +495,11 @@ def verify_project(project_id, location, token, expected_seats=None, silent=Fals
         all_checks.extend(check_geap_governance(project_id, location, token))
 
     has_failures = False
-    for comp, stat, det in all_checks:
+    for check in all_checks:
+        comp, stat, det = check
         if not silent:
             print_row(comp, stat, det)
-        if stat in ("ERROR", "FAIL"):
+        if stat in ("ERROR", "FAIL") or _is_transient_tuple(check):
             has_failures = True
 
     if not silent:
@@ -502,17 +571,17 @@ def main():
         print("No projects identified for verification.", file=sys.stderr)
         sys.exit(1)
 
-    token = get_access_token()
-
     if not args.json:
         print("\nStarting Prism — Gemini Enterprise Post-Deployment Verification...")
 
     start_time = time.time()
-    poll_interval = 15
+    raw_poll = os.environ.get("PRISM_POLL_INTERVAL_SECONDS", "").strip()
+    poll_interval = float(raw_poll) if raw_poll else 15
     json_results = []
     overall_success = True
 
     while True:
+        token = get_access_token()
         json_results = []
         overall_success = True
 
@@ -536,11 +605,22 @@ def main():
             if not success:
                 overall_success = False
 
+            checks_payload = []
+            for c in checks:
+                entry = {"component": c[0], "status": c[1], "details": c[2]}
+                raw_state = getattr(c, "raw_state", None)
+                action_state = getattr(c, "action_state", None)
+                if raw_state is not None:
+                    entry["raw_state"] = raw_state
+                if action_state is not None:
+                    entry["action_state"] = action_state
+                checks_payload.append(entry)
+
             proj_entry = {
                 "project_id": p_id,
                 "success": success,
                 "geap_governance_mode": effective_gov_mode,
-                "checks": [{"component": c[0], "status": c[1], "details": c[2]} for c in checks],
+                "checks": checks_payload,
                 "console_url": f"https://console.cloud.google.com/gen-app-builder/engines?project={p_id}"
             }
             if effective_gov_mode == "foundation":
@@ -552,21 +632,26 @@ def main():
             json_results.append(proj_entry)
 
         has_creating = any(
-            c["status"] in ("CREATING", "INITIALIZING", "STATE_CREATING", "UPDATING")
+            _is_transient_check(c)
             for r in json_results
             for c in r["checks"]
         )
         # If everything succeeded (and nothing is still creating when waiting) or no waiting requested, break
         elapsed = time.time() - start_time
         if (overall_success and not has_creating) or elapsed >= max_wait_seconds:
+            if has_creating:
+                overall_success = False
+                for r in json_results:
+                    if any(_is_transient_check(c) for c in r["checks"]):
+                        r["success"] = False
             break
 
         if not args.json:
             pending = [
-                f"{r['project_id']}:{c['component']}={c['status']}"
+                f"{r['project_id']}:{c['component']}={_pending_label(c)}"
                 for r in json_results
                 for c in r["checks"]
-                if c["status"] in ("ERROR", "FAIL", "CREATING", "INITIALIZING", "STATE_CREATING", "UPDATING")
+                if c["status"] in ("ERROR", "FAIL") or _is_transient_check(c)
             ]
             pending_str = f" ({', '.join(pending)})" if pending else ""
             print(f"  [WAIT] Components not ready{pending_str}. Waiting {poll_interval}s ({int(elapsed)}s / {max_wait_seconds}s elapsed)...")

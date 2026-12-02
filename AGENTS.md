@@ -27,10 +27,12 @@ Execute `make status ARGS="--json"` (add `CUSTOMER=<id>` for isolated `deploymen
 
 ## Cross-Harness Combo-Box Protocol (Stage 0)
 When entering Stage 0 (`make status ARGS="--json"` reports `phase: 0`):
-1. Parse the `interactive_questions` array (`planned_connectors` multi-select, `geap_governance_mode` `"none"` vs `"foundation"`, and `enable_workspace_actions` `"false"` vs `"true"`) and Help Center URLs.
-2. Query the human operator using your harness native combo-box tool (`ask_question`, `AskUserQuestion`) to select connectors, GEAP Agent Governance Foundation, and whether to enable Google Workspace Actions.
-3. Apply user selections non-interactively: `python3 scripts/configure.py --apply-json '<json>'` (or `--governance-mode <none|foundation> --workspace-actions <true|false>`).
-4. Audit remaining variables via `make check-inputs` (and inspect GEAP Day-2 handoff metadata via `make geap-checklist` once provisioned).
+0. **Ahead-of-Time Config**: Operators may pre-seed `terraform.tfvars.json` (or `deployments/<id>/terraform.tfvars.json`) via `make init [CUSTOMER=<id>]` or `python3 scripts/configure.py --from-file <path>`.
+1. Parse the `interactive_questions` array (`planned_connectors` multi-select, `environments` multi-select, `geap_governance_mode` `"none"` vs `"foundation"`, `enable_workspace_actions` `"false"` vs `"true"`, and `admin_feature_profile` `"opinionated"` vs `"default"`) and Help Center URLs.
+2. Query the human operator using your harness native combo-box tool (`ask_question`, `AskUserQuestion`) to select connectors, target environments, GEAP Agent Governance Foundation, Google Workspace Actions, and Admin Feature Profile.
+3. **Confirm Foundation Inputs**: Before writing `terraform.tfvars.json` or running `make plan-foundation`, explicitly confirm `customer_id`, `customer_name`, `environments`, `project_id_prefix`, `folder_id`, `billing_account`, and `billing_project` with the operator (agents may propose `gcloud`-discovered `org_id`, `company_domain`, `workspace_customer_id`, `billing_account`, and `billing_project` as suggested defaults, but must never invent `customer_id`, `customer_name`, `environments`, or `project_id_prefix` unconfirmed).
+4. Apply user selections non-interactively: `python3 scripts/configure.py --apply-json '<json>'` (or `--from-file <path>`, `--governance-mode <none|foundation> --workspace-actions <true|false>`).
+5. Audit remaining variables and warnings (including `billing_project` under user ADC) via `make check-inputs` (and inspect GEAP Day-2 handoff metadata via `make geap-checklist` once provisioned).
 
 ## Human Gates
 | Stage | Gate Reason | Signal for Resuming | Template |

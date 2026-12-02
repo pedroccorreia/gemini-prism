@@ -135,17 +135,21 @@ A code revert alone does **not** move state back from GCS, and the local `.pre-g
    make status
    ```
 2. Configure input variables, select planned enterprise connectors, and choose whether to enable or skip the optional **GEAP Agent Governance Foundation (`geap_governance_mode`)**:
+   - **Ahead-of-Time Scaffolding (Humans / Pre-seeded)**: Scaffold `terraform.tfvars.json` (or `deployments/<id>/terraform.tfvars.json`) without mutating GCP:
+     ```bash
+     make init CUSTOMER=<id>
+     ```
+     Edit the generated file directly with your `customer_id`, `customer_name`, `environments`, `project_id_prefix`, `folder_id`, `billing_account`, and `billing_project`, or apply a JSON file via `python3 scripts/configure.py --from-file <path>`.
    - **Interactive Terminal Wizard (Humans)**: Run the zero-dependency onboarding wizard:
      ```bash
      make configure
      ```
      Prompts first for `planned_connectors` (`[↑/↓]`, `[Space]`, `?` help) and second for **GEAP Agent Governance** (`"foundation"` to enable Agent Registry, Agent Identity, Gateway, Model Armor & Topology APIs + Admin IAM, or `"none"` to skip and deploy Gemini Enterprise only).
-   - **Cross-Harness Combo-Box (Agents)**: Inspect the `interactive_questions` array via `make status ARGS="--json"` or `make check-inputs ARGS="--json"`. Present questions through native harness tools (`ask_question`, `AskUserQuestion`) and apply answers non-interactively:
+   - **Cross-Harness Combo-Box (Agents)**: Inspect the `interactive_questions` array (`planned_connectors`, `environments`, `geap_governance_mode`, `enable_workspace_actions`, `admin_feature_profile`) via `make status ARGS="--json"` or `make check-inputs ARGS="--json"`. Present questions through native harness tools (`ask_question`, `AskUserQuestion`), explicitly confirm `customer_id`, `customer_name`, `environments`, `project_id_prefix`, `folder_id`, `billing_account`, and `billing_project` with the operator before writing `terraform.tfvars.json`, and apply answers non-interactively:
      ```bash
-     python3 scripts/configure.py --apply-json '{"planned_connectors": ["workspace", "jira"], "geap_governance_mode": "foundation", "customer_id": "acme"}'
+     python3 scripts/configure.py --apply-json '{"planned_connectors": ["workspace", "jira"], "environments": ["non-prod", "prod"], "geap_governance_mode": "foundation", "customer_id": "acme"}'
      ```
-   - **Manual Configuration**: Alternatively, edit `terraform.tfvars.json` directly (or copy `cp terraform.tfvars.example terraform.tfvars` for legacy HCL).
-3. Audit configured vs. missing variables:
+3. Audit configured vs. missing variables (and any `billing_project` ADC warnings):
    ```bash
    make check-inputs
    ```

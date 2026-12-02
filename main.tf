@@ -55,7 +55,6 @@ locals {
       service      = "chat.googleapis.com"
       collection   = "chat-collection"
       default_actions = [
-        "create_space",
         "reply_to_thread",
         "add_member_to_space",
         "send_message"
@@ -150,19 +149,6 @@ locals {
     }
   } : {}
 
-  # Workspace OAuth 2.0 Web Application credentials for Actions
-  effective_workspace_client_id = try(coalesce(
-    trimspace(nonsensitive(try(var.workspace_oauth.client_id, ""))),
-    trimspace(nonsensitive(try(var.workspace_auth.client_id, "")))
-  ), "")
-
-  effective_workspace_client_secret = sensitive(try(coalesce(
-    trimspace(try(var.workspace_oauth.client_secret, "")),
-    trimspace(try(var.workspace_auth.client_secret, ""))
-  ), ""))
-
-  has_workspace_client_secret = try(nonsensitive(local.effective_workspace_client_secret != ""), local.effective_workspace_client_secret != "")
-
   # Workspace connectors per environment (when enabled)
   workspace_environment_connectors = var.enable_connectors ? {
     for pair in setproduct(keys(local.environments), tolist(var.workspace_connectors)) :
@@ -209,12 +195,9 @@ locals {
   workspace_connector_action_params = var.enable_connectors ? {
     for pair in setproduct(keys(local.environments), tolist(var.workspace_connectors)) :
     "${pair[0]}-${pair[1]}" => sensitive(
-      (var.enable_workspace_actions || try(coalesce(var.workspace_actions_config[pair[1]].enable_actions, false), false)) ? merge(
-        { "auth_type" = "OAUTH" },
-        local.effective_workspace_client_id != "" ? { "client_id" = local.effective_workspace_client_id } : {},
-        local.effective_workspace_client_secret != "" ? { "client_secret" = local.effective_workspace_client_secret } : {},
-        try(coalesce(var.workspace_actions_config[pair[1]].action_params, {}), {})
-      ) : {}
+      (var.enable_workspace_actions || try(coalesce(var.workspace_actions_config[pair[1]].enable_actions, false), false))
+      ? try(coalesce(var.workspace_actions_config[pair[1]].action_params, {}), {})
+      : {}
     )
   } : {}
 

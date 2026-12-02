@@ -3074,10 +3074,10 @@ class TestGeapGovernanceFoundation(unittest.TestCase):
 
 
 class TestWorkspaceActionsConfig(unittest.TestCase):
-    """Contract and unit tests for Google Workspace BAP Actions + 3LO OAuth architecture."""
+    """Contract and unit tests for Google Workspace BAP Actions + Google-managed OAuth architecture."""
 
     def test_workspace_actions_terraform_contracts(self):
-        """variables.tf, main.tf, outputs.tf, and terraform.tfvars.example must enforce BAP actions, 3LO OAuth, and extra_data_store_ids."""
+        """variables.tf, main.tf, outputs.tf, and terraform.tfvars.example must enforce BAP actions, Google-managed OAuth, and extra_data_store_ids."""
         with open(os.path.join(REPO_ROOT, "variables.tf"), "r", encoding="utf-8") as f:
             vars_content = f.read()
         with open(os.path.join(REPO_ROOT, "main.tf"), "r", encoding="utf-8") as f:
@@ -3096,13 +3096,12 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
         self.assertIn("var.enable_workspace_actions", main_content)
         self.assertIn("var.workspace_actions_config", main_content)
         self.assertIn("lookup(var.extra_data_store_ids, each.key, [])", main_content)
-        self.assertIn("effective_workspace_client_id", main_content)
-        self.assertIn("effective_workspace_client_secret", main_content)
+        self.assertIn("workspace_connector_action_params", main_content)
         self.assertIn('["FEDERATED", "ACTIONS"]', main_content)
-        self.assertIn('{ "auth_type" = "OAUTH" }', main_content)
 
         self.assertIn("workspace_actions =", outputs_content)
-        self.assertIn("output \"workspace_actions_checklist\"", outputs_content)
+        self.assertIn('output "workspace_actions_checklist"', outputs_content)
+        self.assertIn("GOOGLE_MANAGED_OAUTH", outputs_content)
         self.assertTrue(
             re.search(r"^\s*enable_workspace_actions\s*=\s*false\b", example_content, re.MULTILINE),
             "enable_workspace_actions must default to false in terraform.tfvars.example",
@@ -3110,9 +3109,29 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
         self.assertIn("workspace_actions_config =", example_content)
         self.assertIn("extra_data_store_ids =", example_content)
 
-        # Verify default action catalog contains key BAP actions
-        for expected_action in ["create_calendar_event", "update_calendar_event", "send_message", "create_folder", "create_space"]:
+        # Verify default action catalog contains key BAP actions (excluding unsupported google_chat create_space)
+        for expected_action in [
+            "create_calendar_event",
+            "update_calendar_event",
+            "send_message",
+            "reply_to_thread",
+            "add_member_to_space",
+            "create_folder",
+        ]:
             self.assertIn(f'"{expected_action}"', main_content)
+        chat_match = re.search(
+            r'"google_chat"\s*=\s*\{.*?default_actions\s*=\s*\[(.*?)\]',
+            main_content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(chat_match, "google_chat default_actions block not found in main.tf")
+        chat_actions = re.findall(r'"([^"]+)"', chat_match.group(1))
+        self.assertNotIn("create_space", chat_actions)
+        for required_chat_action in ("reply_to_thread", "add_member_to_space", "send_message"):
+            self.assertIn(required_chat_action, chat_actions)
+        # Confluence's create_space default action in variables.tf must remain untouched
+        self.assertIn('"create_space"', vars_content)
+
         for internal_only_action in ["googledocs_update_doc", "googlesheets_update_spreadsheet", "googleslides_update_presentation"]:
             self.assertNotIn(f'"{internal_only_action}"', main_content)
 
@@ -3222,7 +3241,7 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
         self.assertIn("Actions: 2", res_ok[0][2])
 
     def test_configure_and_status_workspace_actions_gate(self):
-        """Workspace actions with 3LO OAuth validation in status.py and configure.py."""
+        """Workspace actions under Google-managed OAuth must NOT block Stage 2 or audit_inputs when TF_VAR_workspace_oauth is absent."""
         questions = configure_module.get_interactive_questions()
         q_ws = next((item for item in questions if item.get("id") == "enable_workspace_actions"), None)
         self.assertIsNotNone(q_ws, "enable_workspace_actions question missing from interactive_questions")
@@ -3251,23 +3270,10 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
                     'enable_workspace_actions = true\n'
                 )
 
-            # When TF_VAR_workspace_oauth is missing, status.py reaches gate 2 with workspace_actions handoff
+            # Under Google-managed OAuth, missing TF_VAR_workspace_oauth must NOT block Stage 2 or audit_inputs
             old_oauth = os.environ.pop("TF_VAR_workspace_oauth", None)
             old_auth = os.environ.pop("TF_VAR_workspace_auth", None)
             try:
-                st_gate = status_module.determine_status(
-                    workdir=tmpdir,
-                    tfvars_path=tfvars_path,
-                    state_path=state_path,
-                    skip_auth_check=True,
-                    skip_tools_check=True,
-                )
-                self.assertEqual(st_gate["phase"], 2)
-                self.assertEqual(st_gate["exit_code"], 2)
-                self.assertEqual(st_gate["handoff_template"], "workspace_actions")
-
-                # When credentials are provided, status proceeds to phase 3
-                os.environ["TF_VAR_workspace_oauth"] = '{"client_id":"cid","client_secret":"csec"}'
                 st_ok = status_module.determine_status(
                     workdir=tmpdir,
                     tfvars_path=tfvars_path,
@@ -3277,6 +3283,14 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
                 )
                 self.assertEqual(st_ok["phase"], 3)
                 self.assertEqual(st_ok["exit_code"], 0)
+                self.assertNotEqual(st_ok.get("phase_name"), "workspace_actions_authorization")
+                self.assertNotEqual(st_ok.get("handoff_template"), "workspace_actions")
+
+                parsed = prism_config_module.read_config(tfvars_path, workdir=tmpdir) or {}
+                audit = configure_module.audit_inputs(parsed, ["workspace"], workdir=tmpdir)
+                missing_names = [m["name"] for m in audit.get("missing_variables", [])]
+                self.assertNotIn("workspace_oauth", missing_names)
+                self.assertEqual(audit["status"], "ok")
             finally:
                 if old_oauth is not None:
                     os.environ["TF_VAR_workspace_oauth"] = old_oauth
@@ -3284,6 +3298,260 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
                     os.environ.pop("TF_VAR_workspace_oauth", None)
                 if old_auth is not None:
                     os.environ["TF_VAR_workspace_auth"] = old_auth
+
+
+class TestIssue26WorkspaceActionsManagedOAuth(unittest.TestCase):
+    """Issue #26 regressions: Google-managed OAuth for Workspace Actions and valid google_chat default_actions."""
+
+    @staticmethod
+    def _extract_hcl_local_block(content, local_name):
+        match = re.search(rf"^\s*{re.escape(local_name)}\s*=", content, re.MULTILINE)
+        if not match:
+            return None
+        brace_start = content.find("{", match.end())
+        if brace_start == -1:
+            return None
+        depth = 0
+        for idx in range(brace_start, len(content)):
+            ch = content[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return content[match.start():idx + 1]
+        return None
+
+    def test_workspace_action_params_omit_client_id_and_secret(self):
+        """workspace_connector_action_params in main.tf must not inject client_id, client_secret, or auth_type."""
+        with open(os.path.join(REPO_ROOT, "main.tf"), "r", encoding="utf-8") as f:
+            main_content = f.read()
+
+        block = self._extract_hcl_local_block(main_content, "workspace_connector_action_params")
+        self.assertIsNotNone(block, "workspace_connector_action_params local not found in main.tf")
+        self.assertIn("sensitive(", block)
+        self.assertIn("var.workspace_actions_config", block)
+        for forbidden_key in ('"client_id"', '"client_secret"', '"auth_type"'):
+            self.assertNotIn(
+                forbidden_key,
+                block,
+                f"workspace_connector_action_params must not inject {forbidden_key} under Google-managed OAuth:\n{block}",
+            )
+
+    def test_google_chat_excludes_unsupported_create_space(self):
+        """google_chat default_actions in main.tf must exclude create_space and retain valid Chat BAP actions."""
+        with open(os.path.join(REPO_ROOT, "main.tf"), "r", encoding="utf-8") as f:
+            main_content = f.read()
+        with open(os.path.join(REPO_ROOT, "variables.tf"), "r", encoding="utf-8") as f:
+            vars_content = f.read()
+
+        chat_match = re.search(
+            r'"google_chat"\s*=\s*\{.*?default_actions\s*=\s*\[(.*?)\]',
+            main_content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(chat_match, "google_chat default_actions block not found in main.tf")
+        chat_actions = set(re.findall(r'"([^"]+)"', chat_match.group(1)))
+
+        self.assertNotIn("create_space", chat_actions)
+        self.assertTrue(
+            {"reply_to_thread", "add_member_to_space", "send_message"}.issubset(chat_actions),
+            f"Expected Chat BAP actions missing from google_chat default_actions: {chat_actions}",
+        )
+        # Confluence's create_space action in variables.tf must remain untouched
+        self.assertIn('"create_space"', vars_content)
+
+    def test_sync_workspace_actions_succeeds_without_oauth_secrets_and_omits_client_params(self):
+        """configure.py --sync-workspace-actions must succeed with 0 OAuth secrets and omit client_id/client_secret."""
+        recorded = {"patches": []}
+
+        class _WorkspacePatchHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_PATCH(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                recorded["patches"].append({"path": self.path, "body": body})
+                resp = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workdir = os.path.join(tmpdir, "work")
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(workdir, exist_ok=True)
+            os.makedirs(stub_dir, exist_ok=True)
+
+            gcloud_stub = os.path.join(stub_dir, "gcloud")
+            with open(gcloud_stub, "w", encoding="utf-8") as f:
+                f.write('#!/usr/bin/env bash\nprintf "%s\\n" "tok-ws-managed"\nexit 0\n')
+            os.chmod(gcloud_stub, 0o755)
+
+            with open(os.path.join(workdir, "terraform.tfvars"), "w", encoding="utf-8") as f:
+                f.write(
+                    'enable_connectors = true\n'
+                    'enable_workspace_actions = true\n'
+                )
+
+            state_data = {
+                "version": 4,
+                "resources": [
+                    {
+                        "type": "google_discovery_engine_data_connector",
+                        "name": "connectors",
+                        "instances": [
+                            {
+                                "index_key": "non-prod-google_calendar",
+                                "attributes": {
+                                    "data_source": "google_calendar",
+                                    "connector_modes": ["FEDERATED", "ACTIONS"],
+                                    "project": "test-proj",
+                                    "location": "global",
+                                    "collection_id": "calendar-collection",
+                                },
+                            },
+                            {
+                                "index_key": "non-prod-google_chat",
+                                "attributes": {
+                                    "data_source": "google_chat",
+                                    "connector_modes": ["FEDERATED", "ACTIONS"],
+                                    "project": "test-proj",
+                                    "location": "global",
+                                    "collection_id": "chat-collection",
+                                },
+                            },
+                        ],
+                    }
+                ],
+            }
+            with open(os.path.join(workdir, "terraform.tfstate"), "w", encoding="utf-8") as f:
+                json.dump(state_data, f)
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _WorkspacePatchHandler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{server.server_address[1]}"
+
+            try:
+                env = os.environ.copy()
+                env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                env["PRISM_DISCOVERYENGINE_BASE_URL"] = base_url
+                env["PRISM_HTTP_TIMEOUT_SECONDS"] = "5"
+                env.pop("TF_VAR_workspace_oauth", None)
+                env.pop("TF_VAR_workspace_auth", None)
+                env.pop("GOOGLE_OAUTH_ACCESS_TOKEN", None)
+
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "configure.py"),
+                        "--sync-workspace-actions",
+                        "--workdir",
+                        workdir,
+                    ],
+                    cwd=workdir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Expected exit 0 from --sync-workspace-actions without OAuth secrets:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertEqual(
+                len(recorded["patches"]),
+                2,
+                f"Expected 2 PATCH requests for Workspace connectors, got {len(recorded['patches'])}: {recorded['patches']}",
+            )
+            patched_paths = [p["path"] for p in recorded["patches"]]
+            self.assertTrue(
+                any("/collections/calendar-collection/dataConnector?updateMask=actionConfig" in p for p in patched_paths),
+                f"Missing calendar-collection PATCH: {patched_paths}",
+            )
+            self.assertTrue(
+                any("/collections/chat-collection/dataConnector?updateMask=actionConfig" in p for p in patched_paths),
+                f"Missing chat-collection PATCH: {patched_paths}",
+            )
+            for patch_req in recorded["patches"]:
+                action_cfg = patch_req["body"].get("actionConfig", {})
+                self.assertTrue(action_cfg.get("isActionConfigured"), f"Missing isActionConfigured=True: {patch_req}")
+                self.assertTrue(action_cfg.get("createBapConnection"), f"Missing createBapConnection=True: {patch_req}")
+                action_params = action_cfg.get("actionParams") or {}
+                self.assertNotIn("client_id", action_params, f"client_id must not be sent: {patch_req}")
+                self.assertNotIn("client_secret", action_params, f"client_secret must not be sent: {patch_req}")
+                self.assertNotIn("auth_type", action_params, f"auth_type must not be sent: {patch_req}")
+
+    def test_status_does_not_block_workspace_actions_without_oauth_secret(self):
+        """status.py --json must advance past Stage 2 when enable_workspace_actions=true and no OAuth secret exists."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "terraform.tfstate"), "w", encoding="utf-8") as sf:
+                json.dump(
+                    {
+                        "version": 4,
+                        "resources": [],
+                        "outputs": {"project_ids": {"value": {"non-prod": "testcust-non-prod"}}},
+                    },
+                    sf,
+                )
+            with open(os.path.join(tmpdir, "terraform.tfvars"), "w", encoding="utf-8") as tf:
+                tf.write(
+                    'customer_id = "testcust"\n'
+                    'customer_name = "Test Cust"\n'
+                    'company_domain = "testcust.org"\n'
+                    'workspace_customer_id = "C09999999"\n'
+                    'billing_account = "012345-6789AB-CDEF01"\n'
+                    'environments = ["non-prod"]\n'
+                    'planned_connectors = ["workspace"]\n'
+                    'enable_connectors = true\n'
+                    'enable_workspace_actions = true\n'
+                )
+
+            env = os.environ.copy()
+            env.pop("TF_VAR_workspace_oauth", None)
+            env.pop("TF_VAR_workspace_auth", None)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "status.py"),
+                    "--json",
+                    "--workdir",
+                    tmpdir,
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                ],
+                cwd=tmpdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+            self.assertNotEqual(
+                proc.returncode,
+                2,
+                f"status.py --json must NOT block at Stage 2 without workspace OAuth secret:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Expected exit 0 from status.py --json:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            data = json.loads(proc.stdout)
+            self.assertGreater(data.get("phase", 0), 2, f"Expected status to advance past Stage 2: {data}")
+            self.assertNotEqual(data.get("phase_name"), "workspace_actions_authorization")
+            self.assertNotEqual(data.get("handoff_template"), "workspace_actions")
 
 
 class TestMarketingCatalogAndPackager(unittest.TestCase):

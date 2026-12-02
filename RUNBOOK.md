@@ -52,6 +52,73 @@ python3 scripts/_prism_config.py --import-hcl terraform.tfvars
 
 ---
 
+## Multi-Customer Isolation (`CUSTOMER=<id>`) & Opt-In GCS Remote State Migration
+
+### Isolated Per-Customer Deployments (`deployments/<customer>/`)
+
+Pass `CUSTOMER=<id>` (lowercase alphanumeric, `-`, `_`, e.g. `acme`) to any `make` target — or `CUSTOMER=<id> ./bootstrap.sh` — to isolate all runtime artefacts under `deployments/<customer>/` (`terraform.tfvars.json`, `terraform.tfstate`, `.plans/`, `.env.*`, `config/license_allocations.json`, and `backend.hcl`, all gitignored):
+
+```bash
+make configure CUSTOMER=acme
+make status CUSTOMER=acme
+make plan-foundation CUSTOMER=acme && make apply-foundation CUSTOMER=acme
+make plan-connectors CUSTOMER=acme && make apply-connectors CUSTOMER=acme
+make licenses CUSTOMER=acme
+make verify CUSTOMER=acme
+```
+
+Omitting `CUSTOMER` preserves existing root-level behaviour unchanged with zero migration required.
+
+### Opt-In GCS Remote State Migration
+
+GCS remote state with native locking is opt-in (`versions.tf` stays unchanged). Require explicit approval per deployment before creating a state bucket or running `-migrate-state`.
+
+1. **Back up local state first (mandatory — never delete this backup during migration):**
+   ```bash
+   # Root-level deployment:
+   cp terraform.tfstate terraform.tfstate.pre-gcs.bak
+   # Isolated customer deployment:
+   cp deployments/<customer>/terraform.tfstate deployments/<customer>/terraform.tfstate.pre-gcs.bak
+   ```
+2. **Enable the GCS backend template:**
+   ```bash
+   cp backend.tf.example backend.tf
+   ```
+3. **Create `deployments/<customer>/backend.hcl`** (gitignored):
+   ```hcl
+   bucket = "<your-versioned-state-bucket>"
+   prefix = "prism/<customer>"
+   ```
+4. **Migrate state to GCS:**
+   - **Root-level local state (`./terraform.tfstate`):**
+     ```bash
+     terraform init -backend-config=deployments/<customer>/backend.hcl -migrate-state
+     ```
+   - **Isolated local state (`deployments/<customer>/terraform.tfstate`):**
+     ```bash
+     terraform init -backend-config=deployments/<customer>/backend.hcl -reconfigure
+     terraform state push deployments/<customer>/terraform.tfstate
+     ```
+5. **Verify zero diff:** Run `make status CUSTOMER=<customer>` and `make plan-connectors CUSTOMER=<customer>` (or omit `CUSTOMER` for root) and confirm 0 unexpected deletes or replacements. Keep `*.pre-gcs.bak` intact.
+
+### Rollback (Returning to Local State)
+
+A code revert alone does **not** move state back from GCS, and the local `.pre-gcs.bak` backup must remain intact:
+
+1. Pull the current remote state (or use `terraform.tfstate.pre-gcs.bak` if no applies occurred after migration):
+   ```bash
+   terraform state pull > deployments/<customer>/terraform.tfstate.rollback
+   ```
+2. Remove `backend.tf` (keep `backend.tf.example`).
+3. Restore the local state file (`cp deployments/<customer>/terraform.tfstate.rollback deployments/<customer>/terraform.tfstate`, or `cp terraform.tfstate.pre-gcs.bak terraform.tfstate` for root).
+4. Re-initialise Terraform locally and verify a zero-diff plan:
+   ```bash
+   terraform init -reconfigure
+   make status CUSTOMER=<customer>
+   ```
+
+---
+
 ## Stage 0 — Preflight & Inputs
 
 **Owner:** Agent (Human supplies customer values)

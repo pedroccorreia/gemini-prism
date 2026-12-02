@@ -1,6 +1,29 @@
 .PHONY: status configure check-inputs enable-connectors plan-foundation apply-foundation plan-governance apply-governance dwd-checklist workspace-actions-checklist jira-checklist confluence-checklist slack-checklist people-checklist hubspot-checklist geap-checklist plan-connectors apply-connectors licenses-dryrun licenses licenses-list verify check-marketing package-marketing deploy-marketing test help
 
 WAIT ?= 15m
+CUSTOMER ?=
+
+ifneq ($(strip $(CUSTOMER)),)
+CUSTOMER := $(strip $(CUSTOMER))
+export _PRISM_CUSTOMER_CHECK := $(CUSTOMER)
+ifneq ($(shell python3 -c 'import os, re, sys; sys.exit(0 if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", os.environ.get("_PRISM_CUSTOMER_CHECK", "")) else 1)' && echo ok),ok)
+$(error Invalid CUSTOMER '$(CUSTOMER)': must match ^[a-z0-9][a-z0-9_-]*$$)
+endif
+unexport _PRISM_CUSTOMER_CHECK
+DEPLOY_DIR := deployments/$(CUSTOMER)
+PLANS_DIR := $(DEPLOY_DIR)/.plans
+CUSTOMER_FLAG := --customer $(CUSTOMER)
+CREDS_WORKDIR_FLAG := --workdir $(DEPLOY_DIR)
+TF_STATE_ARG = $$(if [ ! -f backend.tf ]; then printf '%s' '-state=$(DEPLOY_DIR)/terraform.tfstate'; fi)
+TF_CUSTOMER_PLAN_ARGS = -var-file="$$(python3 -c 'import sys; from scripts._prism_config import resolve_config_path; print(resolve_config_path("$(DEPLOY_DIR)"))')" -var="license_allocations_path=$(DEPLOY_DIR)/config/license_allocations.json" $(TF_STATE_ARG)
+else
+DEPLOY_DIR := .
+PLANS_DIR := .plans
+CUSTOMER_FLAG :=
+CREDS_WORKDIR_FLAG :=
+TF_STATE_ARG :=
+TF_CUSTOMER_PLAN_ARGS :=
+endif
 
 help:
 	@echo ""
@@ -8,7 +31,7 @@ help:
 	@echo "  ═══╬─╱  ╲──✦   P R I S M   │ Gemini Enterprise Provisioning Engine"
 	@echo "  ═══╝╱____╲     v1.0        │ Workspace · Jira · Confluence · Slack · HubSpot · Identity · Licensing"
 	@echo ""
-	@echo "Available targets:"
+	@echo "Available targets (pass CUSTOMER=<id> to isolate under deployments/<id>/):"
 	@echo "  status                      - Check deployment status & live phase"
 	@echo "  configure                   - Run interactive connector onboarding & configuration wizard"
 	@echo "  check-inputs                - Audit Terraform inputs, missing variables, and Help Center links"
@@ -37,80 +60,80 @@ help:
 	@echo "  test                        - Run test harness and Terraform validation"
 
 status:
-	python3 scripts/status.py $(ARGS)
+	python3 scripts/status.py$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG)) $(ARGS)
 
 configure:
-	python3 scripts/configure.py $(ARGS)
+	python3 scripts/configure.py$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG)) $(ARGS)
 
 check-inputs:
-	python3 scripts/configure.py --check $(ARGS)
+	python3 scripts/configure.py --check$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG)) $(ARGS)
 
 enable-connectors:
-	python3 scripts/configure.py --enable-connectors $(ARGS)
+	python3 scripts/configure.py --enable-connectors$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG)) $(ARGS)
 
 plan-foundation:
-	@mkdir -m 0700 -p .plans && chmod 0700 .plans
-	(umask 077 && python3 scripts/credentials.py --with-token --exec -- terraform plan -input=false -var="enable_connectors=false" -var="enable_jira_connector=false" -var="enable_confluence_connector=false" -var="enable_slack_connector=false" -var="enable_people_directory_connector=false" -var="enable_hubspot_connector=false" -out=.plans/foundation.tfplan) && chmod 0600 .plans/foundation.tfplan
-	python3 scripts/plan_guard.py .plans/foundation.tfplan
+	@mkdir -m 0700 -p $(PLANS_DIR) && chmod 0700 $(PLANS_DIR)
+	(umask 077 && python3 scripts/credentials.py$(if $(CREDS_WORKDIR_FLAG), $(CREDS_WORKDIR_FLAG)) --with-token --exec -- terraform plan -input=false$(if $(TF_CUSTOMER_PLAN_ARGS), $(TF_CUSTOMER_PLAN_ARGS)) -var="enable_connectors=false" -var="enable_jira_connector=false" -var="enable_confluence_connector=false" -var="enable_slack_connector=false" -var="enable_people_directory_connector=false" -var="enable_hubspot_connector=false" -out=$(PLANS_DIR)/foundation.tfplan) && chmod 0600 $(PLANS_DIR)/foundation.tfplan
+	python3 scripts/plan_guard.py $(PLANS_DIR)/foundation.tfplan
 
 apply-foundation:
-	python3 scripts/plan_guard.py .plans/foundation.tfplan
-	python3 scripts/credentials.py --with-token --exec -- terraform apply -input=false .plans/foundation.tfplan
+	python3 scripts/plan_guard.py $(PLANS_DIR)/foundation.tfplan
+	python3 scripts/credentials.py$(if $(CREDS_WORKDIR_FLAG), $(CREDS_WORKDIR_FLAG)) --with-token --exec -- terraform apply -input=false$(if $(TF_STATE_ARG), $(TF_STATE_ARG)) $(PLANS_DIR)/foundation.tfplan
 
 dwd-checklist:
-	@python3 scripts/status.py --dwd-checklist
+	@python3 scripts/status.py --dwd-checklist$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 workspace-actions-checklist:
-	@python3 scripts/status.py --workspace-actions-checklist
+	@python3 scripts/status.py --workspace-actions-checklist$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 jira-checklist:
-	@python3 scripts/status.py --jira-checklist
+	@python3 scripts/status.py --jira-checklist$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 confluence-checklist:
-	@python3 scripts/status.py --confluence-checklist
+	@python3 scripts/status.py --confluence-checklist$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 slack-checklist:
-	@python3 scripts/status.py --slack-checklist
+	@python3 scripts/status.py --slack-checklist$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 people-checklist:
-	@python3 scripts/status.py --people-directory-checklist
+	@python3 scripts/status.py --people-directory-checklist$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 hubspot-checklist:
-	@python3 scripts/status.py --hubspot-checklist
+	@python3 scripts/status.py --hubspot-checklist$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 geap-checklist:
-	@python3 scripts/status.py --geap-checklist
+	@python3 scripts/status.py --geap-checklist$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 plan-governance:
-	@mkdir -m 0700 -p .plans && chmod 0700 .plans
-	(umask 077 && python3 scripts/credentials.py --with-token --exec -- terraform plan -input=false -target=google_project_service.services -target=google_project_service_identity.geap_sa -target=google_project_iam_member.group_admins_geap -out=.plans/governance.tfplan) && chmod 0600 .plans/governance.tfplan
-	python3 scripts/plan_guard.py .plans/governance.tfplan
+	@mkdir -m 0700 -p $(PLANS_DIR) && chmod 0700 $(PLANS_DIR)
+	(umask 077 && python3 scripts/credentials.py$(if $(CREDS_WORKDIR_FLAG), $(CREDS_WORKDIR_FLAG)) --with-token --exec -- terraform plan -input=false$(if $(TF_CUSTOMER_PLAN_ARGS), $(TF_CUSTOMER_PLAN_ARGS)) -target=google_project_service.services -target=google_project_service_identity.geap_sa -target=google_project_iam_member.group_admins_geap -out=$(PLANS_DIR)/governance.tfplan) && chmod 0600 $(PLANS_DIR)/governance.tfplan
+	python3 scripts/plan_guard.py $(PLANS_DIR)/governance.tfplan
 
 apply-governance:
-	python3 scripts/plan_guard.py .plans/governance.tfplan
-	python3 scripts/credentials.py --with-token --exec -- terraform apply -input=false .plans/governance.tfplan
+	python3 scripts/plan_guard.py $(PLANS_DIR)/governance.tfplan
+	python3 scripts/credentials.py$(if $(CREDS_WORKDIR_FLAG), $(CREDS_WORKDIR_FLAG)) --with-token --exec -- terraform apply -input=false$(if $(TF_STATE_ARG), $(TF_STATE_ARG)) $(PLANS_DIR)/governance.tfplan
 
 plan-connectors:
-	@mkdir -m 0700 -p .plans && chmod 0700 .plans
-	python3 scripts/adopt_assistant.py
-	(umask 077 && python3 scripts/credentials.py --with-token --exec -- terraform plan -input=false -out=.plans/connectors.tfplan) && chmod 0600 .plans/connectors.tfplan
-	python3 scripts/plan_guard.py .plans/connectors.tfplan
+	@mkdir -m 0700 -p $(PLANS_DIR) && chmod 0700 $(PLANS_DIR)
+	python3 scripts/adopt_assistant.py$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
+	(umask 077 && python3 scripts/credentials.py$(if $(CREDS_WORKDIR_FLAG), $(CREDS_WORKDIR_FLAG)) --with-token --exec -- terraform plan -input=false$(if $(TF_CUSTOMER_PLAN_ARGS), $(TF_CUSTOMER_PLAN_ARGS)) -out=$(PLANS_DIR)/connectors.tfplan) && chmod 0600 $(PLANS_DIR)/connectors.tfplan
+	python3 scripts/plan_guard.py $(PLANS_DIR)/connectors.tfplan
 
 apply-connectors:
-	python3 scripts/plan_guard.py .plans/connectors.tfplan
-	python3 scripts/credentials.py --with-token --exec -- terraform apply -input=false .plans/connectors.tfplan && python3 scripts/configure.py --sync-workspace-actions
+	python3 scripts/plan_guard.py $(PLANS_DIR)/connectors.tfplan
+	python3 scripts/credentials.py$(if $(CREDS_WORKDIR_FLAG), $(CREDS_WORKDIR_FLAG)) --with-token --exec -- terraform apply -input=false$(if $(TF_STATE_ARG), $(TF_STATE_ARG)) $(PLANS_DIR)/connectors.tfplan && python3 scripts/configure.py --sync-workspace-actions$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 licenses-dryrun:
-	python3 scripts/allocate_licenses.py --distribute --dry-run
+	python3 scripts/allocate_licenses.py --distribute --dry-run$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 licenses: licenses-dryrun
-	python3 scripts/allocate_licenses.py --distribute
+	python3 scripts/allocate_licenses.py --distribute$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 licenses-list:
-	python3 scripts/allocate_licenses.py --list
+	python3 scripts/allocate_licenses.py --list$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 verify:
-	python3 scripts/verify.py --wait $(WAIT)
+	python3 scripts/verify.py --wait $(WAIT)$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG))
 
 check-marketing:
 	python3 scripts/package_marketing_assets.py --check $(ARGS)

@@ -22,6 +22,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import secrets
 import sys
 
@@ -490,6 +491,51 @@ def render_hcl(data):
     return "\n".join(lines) + "\n"
 
 
+_CUSTOMER_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+
+def validate_customer_id(customer: str) -> str:
+    """
+    Validate a customer identifier for safe path namespacing under deployments/<customer>/.
+    Enforces ^[a-z0-9][a-z0-9_-]*$ and raises ValueError on invalid or path-traversal inputs.
+    """
+    if not isinstance(customer, str) or not _CUSTOMER_ID_RE.fullmatch(customer):
+        raise ValueError(
+            f"Invalid customer ID {customer!r}: must match ^[a-z0-9][a-z0-9_-]*$"
+        )
+    return customer
+
+
+def resolve_deployment_dir(workdir=".", customer=None) -> str:
+    """
+    Resolve the effective deployment directory for a root or customer-isolated deployment.
+    Uses explicit customer arg, falling back to PRISM_CUSTOMER env var.
+    Returns workdir unchanged when no customer is active; otherwise returns
+    <workdir>/deployments/<customer>.
+    """
+    base = os.fspath(workdir) if workdir else "."
+    resolved_customer = customer or os.environ.get("PRISM_CUSTOMER", "").strip() or None
+    if resolved_customer is None:
+        return base
+    validated = validate_customer_id(resolved_customer)
+    return os.path.join(base, "deployments", validated)
+
+
+def resolve_deployment_paths(workdir=".", customer=None) -> dict:
+    """
+    Resolve all standard runtime artefact paths for a root or customer-isolated deployment.
+    """
+    deployment_dir = resolve_deployment_dir(workdir=workdir, customer=customer)
+    return {
+        "deployment_dir": deployment_dir,
+        "config_file": resolve_config_path(deployment_dir),
+        "state_file": os.path.join(deployment_dir, "terraform.tfstate"),
+        "plans_dir": os.path.join(deployment_dir, ".plans"),
+        "license_allocations_file": os.path.join(deployment_dir, "config", "license_allocations.json"),
+        "backend_config_file": os.path.join(deployment_dir, "backend.hcl"),
+    }
+
+
 def resolve_config_path(workdir=".", config_path=None):
     """
     Resolve the active Prism configuration path.
@@ -610,6 +656,12 @@ def _load_seed_config(target_path, workdir):
         wd_candidate = os.path.join(os.fspath(workdir), "terraform.tfvars.example")
         if wd_candidate not in candidates:
             candidates.append(wd_candidate)
+    abs_dir = os.path.abspath(dir_name)
+    parent_dir = os.path.dirname(abs_dir)
+    if os.path.basename(parent_dir) == "deployments":
+        root_candidate = os.path.join(os.path.dirname(parent_dir), "terraform.tfvars.example")
+        if root_candidate not in candidates:
+            candidates.append(root_candidate)
 
     for candidate in candidates:
         if os.path.exists(candidate):

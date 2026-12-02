@@ -532,4 +532,10 @@ variable "engine_features_override" {
   }
 }
 
+variable "license_allocations_path" {
+  type        = string
+  description = "Optional path override for the generated license_allocations.json file (e.g. deployments/<customer>/config/license_allocations.json). Defaults to <module>/config/license_allocations.json when empty."
+  default     = ""
+}
+
 

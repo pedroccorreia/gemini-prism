@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -6599,6 +6600,665 @@ class TestRelease5OneConfigSource(unittest.TestCase):
                 cfg_out.get("stage"),
                 4,
                 f"Expected configure.py --check --json to report stage 4 (not 5), got: {cfg_out}",
+            )
+
+
+class TestRelease6IsolationRemoteState(unittest.TestCase):
+    """Independent-oracle tests for Release 6 (v2.1.0 Isolation & remote state)."""
+
+    @staticmethod
+    def _clean_env(stub_dir=None, extra=None):
+        env = os.environ.copy()
+        for key in list(env.keys()):
+            if key.startswith("TF_VAR_") or key in (
+                "PRISM_CUSTOMER",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "CLOUDSDK_AUTH_ACCESS_TOKEN",
+                "GOOGLE_OAUTH_ACCESS_TOKEN",
+            ):
+                env.pop(key, None)
+        if stub_dir:
+            env["PATH"] = f"{stub_dir}{os.pathsep}{env.get('PATH', '')}"
+        if extra:
+            env.update(extra)
+        return env
+
+    @staticmethod
+    def _create_gcloud_stub(stub_dir):
+        gcloud_stub = os.path.join(stub_dir, "gcloud")
+        script = (
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "print('stub-access-token')\n"
+            "sys.exit(0)\n"
+        )
+        with open(gcloud_stub, "w", encoding="utf-8") as f:
+            f.write(script)
+        os.chmod(gcloud_stub, 0o755)
+        return gcloud_stub
+
+    @staticmethod
+    def _create_terraform_stub(stub_dir, log_file):
+        tf_stub = os.path.join(stub_dir, "terraform")
+        plan_payload = {
+            "resource_changes": [
+                {
+                    "address": 'google_project.projects["prod"]',
+                    "type": "google_project",
+                    "change": {"actions": ["create"]},
+                }
+            ]
+        }
+        script = (
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"log_file = {log_file!r}\n"
+            f"plan_payload = {plan_payload!r}\n"
+            "argv = sys.argv[1:]\n"
+            "with open(log_file, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(json.dumps({\n"
+            "        'argv': argv,\n"
+            "        'tf_var_jira_auth': os.environ.get('TF_VAR_jira_auth', ''),\n"
+            "    }) + '\\n')\n"
+            "if argv and argv[0] == 'plan':\n"
+            "    for arg in argv[1:]:\n"
+            "        if arg.startswith('-out='):\n"
+            "            out_path = arg.split('=', 1)[1]\n"
+            "            os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)\n"
+            "            with open(out_path, 'w', encoding='utf-8') as pf:\n"
+            "                pf.write('stub-plan')\n"
+            "    sys.exit(0)\n"
+            "if len(argv) >= 2 and argv[0] == 'show' and '-json' in argv:\n"
+            "    print(json.dumps(plan_payload))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        with open(tf_stub, "w", encoding="utf-8") as f:
+            f.write(script)
+        os.chmod(tf_stub, 0o755)
+        return tf_stub
+
+    @staticmethod
+    def _write_json(path, payload, mode=None):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        if mode is not None:
+            os.chmod(path, mode)
+
+    def test_side_by_side_customer_deployments_never_cross(self):
+        """Side-by-side deployments/acme and deployments/globex must stay isolated across status, credentials, plans, and licence files."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workdir = os.path.join(tmpdir, "work")
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(workdir, exist_ok=True)
+            os.makedirs(stub_dir, exist_ok=True)
+
+            shutil.copy2(os.path.join(REPO_ROOT, "Makefile"), os.path.join(workdir, "Makefile"))
+            shutil.copytree(
+                os.path.join(REPO_ROOT, "scripts"),
+                os.path.join(workdir, "scripts"),
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+
+            acme_dir = os.path.join(workdir, "deployments", "acme")
+            globex_dir = os.path.join(workdir, "deployments", "globex")
+
+            # Acme fixture: Stage 1 (no state), acme-secret, acme-prod licence file
+            self._write_json(
+                os.path.join(acme_dir, "terraform.tfvars.json"),
+                {
+                    "customer_id": "acme",
+                    "customer_name": "Acme Corp",
+                    "company_domain": "acme.com",
+                    "workspace_customer_id": "C01111111",
+                    "billing_account": "012345-6789AB-CDEF01",
+                    "environments": ["prod"],
+                    "enable_connectors": False,
+                    "enable_jira_connector": False,
+                },
+            )
+            self._write_json(
+                os.path.join(acme_dir, ".env.jira"),
+                {"api_token": "acme-secret"},
+                mode=0o600,
+            )
+            self._write_json(
+                os.path.join(acme_dir, "config", "license_allocations.json"),
+                {
+                    "billing_account": "012345-6789AB-CDEF01",
+                    "license_config_id": "lic-acme",
+                    "licensing_project": "acme-prod",
+                    "location": "global",
+                    "allocations": [
+                        {
+                            "environment": "prod",
+                            "project_id": "acme-prod",
+                            "project_number": "111111111111",
+                            "seat_count": 10,
+                        }
+                    ],
+                },
+                mode=0o600,
+            )
+
+            # Globex fixture: Stage 2 (projects in state, connectors disabled), globex-secret, globex-prod licence file
+            self._write_json(
+                os.path.join(globex_dir, "terraform.tfvars.json"),
+                {
+                    "customer_id": "globex",
+                    "customer_name": "Globex Corp",
+                    "company_domain": "globex.com",
+                    "workspace_customer_id": "C02222222",
+                    "billing_account": "012345-6789AB-CDEF02",
+                    "environments": ["prod"],
+                    "enable_connectors": False,
+                    "enable_jira_connector": False,
+                },
+            )
+            self._write_json(
+                os.path.join(globex_dir, "terraform.tfstate"),
+                {
+                    "version": 4,
+                    "resources": [],
+                    "outputs": {
+                        "project_ids": {"value": {"prod": "globex-prod"}},
+                    },
+                },
+            )
+            self._write_json(
+                os.path.join(globex_dir, ".env.jira"),
+                {"api_token": "globex-secret"},
+                mode=0o600,
+            )
+            self._write_json(
+                os.path.join(globex_dir, "config", "license_allocations.json"),
+                {
+                    "billing_account": "012345-6789AB-CDEF02",
+                    "license_config_id": "lic-globex",
+                    "licensing_project": "globex-prod",
+                    "location": "global",
+                    "allocations": [
+                        {
+                            "environment": "prod",
+                            "project_id": "globex-prod",
+                            "project_number": "222222222222",
+                            "seat_count": 20,
+                        }
+                    ],
+                },
+                mode=0o600,
+            )
+
+            status_script = os.path.join(workdir, "scripts", "status.py")
+            creds_script = os.path.join(workdir, "scripts", "credentials.py")
+
+            # 1. status.py reports phase 1 for acme and phase 2 for globex
+            acme_status_proc = subprocess.run(
+                [
+                    sys.executable,
+                    status_script,
+                    "--workdir",
+                    workdir,
+                    "--customer",
+                    "acme",
+                    "--json",
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                ],
+                cwd=workdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                acme_status_proc.returncode,
+                0,
+                f"acme status.py failed:\nSTDOUT:\n{acme_status_proc.stdout}\nSTDERR:\n{acme_status_proc.stderr}",
+            )
+            acme_status = json.loads(acme_status_proc.stdout)
+            self.assertEqual(acme_status.get("phase"), 1, f"Expected acme phase 1, got: {acme_status}")
+
+            globex_status_proc = subprocess.run(
+                [
+                    sys.executable,
+                    status_script,
+                    "--workdir",
+                    workdir,
+                    "--customer",
+                    "globex",
+                    "--json",
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                ],
+                cwd=workdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                globex_status_proc.returncode,
+                2,
+                f"globex status.py expected exit 2 (Stage 2 gate):\nSTDOUT:\n{globex_status_proc.stdout}\nSTDERR:\n{globex_status_proc.stderr}",
+            )
+            globex_status = json.loads(globex_status_proc.stdout)
+            self.assertEqual(globex_status.get("phase"), 2, f"Expected globex phase 2, got: {globex_status}")
+
+            # 2. credentials.py --exec isolates .env.jira per deployment directory
+            acme_creds_proc = subprocess.run(
+                [
+                    sys.executable,
+                    creds_script,
+                    "--workdir",
+                    acme_dir,
+                    "--exec",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import os; print(os.environ.get('TF_VAR_jira_auth', ''))",
+                ],
+                cwd=workdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(acme_creds_proc.returncode, 0, f"acme credentials.py failed: {acme_creds_proc.stderr}")
+            self.assertIn("acme-secret", acme_creds_proc.stdout)
+            self.assertNotIn("globex-secret", acme_creds_proc.stdout)
+
+            globex_creds_proc = subprocess.run(
+                [
+                    sys.executable,
+                    creds_script,
+                    "--workdir",
+                    globex_dir,
+                    "--exec",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import os; print(os.environ.get('TF_VAR_jira_auth', ''))",
+                ],
+                cwd=workdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(globex_creds_proc.returncode, 0, f"globex credentials.py failed: {globex_creds_proc.stderr}")
+            self.assertIn("globex-secret", globex_creds_proc.stdout)
+            self.assertNotIn("acme-secret", globex_creds_proc.stdout)
+
+            # 3. make plan-foundation CUSTOMER=acme creates plan ONLY under deployments/acme/.plans/ (0700 dir, 0600 file)
+            tf_log = os.path.join(tmpdir, "tf_calls.jsonl")
+            self._create_gcloud_stub(stub_dir)
+            self._create_terraform_stub(stub_dir, tf_log)
+
+            plan_proc = subprocess.run(
+                ["make", "plan-foundation", "CUSTOMER=acme"],
+                cwd=workdir,
+                env=self._clean_env(stub_dir=stub_dir),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                plan_proc.returncode,
+                0,
+                f"make plan-foundation CUSTOMER=acme failed:\nSTDOUT:\n{plan_proc.stdout}\nSTDERR:\n{plan_proc.stderr}",
+            )
+
+            acme_plans_dir = os.path.join(acme_dir, ".plans")
+            acme_plan_file = os.path.join(acme_plans_dir, "foundation.tfplan")
+            self.assertTrue(os.path.isdir(acme_plans_dir), f"Expected {acme_plans_dir} to exist")
+            self.assertTrue(os.path.isfile(acme_plan_file), f"Expected {acme_plan_file} to exist")
+            self.assertEqual(
+                stat.S_IMODE(os.stat(acme_plans_dir).st_mode),
+                0o700,
+                f"Expected {acme_plans_dir} mode 0700",
+            )
+            self.assertEqual(
+                stat.S_IMODE(os.stat(acme_plan_file).st_mode),
+                0o600,
+                f"Expected {acme_plan_file} mode 0600",
+            )
+            self.assertFalse(
+                os.path.exists(os.path.join(workdir, ".plans")),
+                "Root .plans/ must NOT be created when CUSTOMER=acme is set",
+            )
+            self.assertFalse(
+                os.path.exists(os.path.join(globex_dir, ".plans")),
+                "deployments/globex/.plans/ must NOT be created when CUSTOMER=acme is set",
+            )
+
+            # Verify terraform stub saw acme-only secret and acme licence path
+            with open(tf_log, "r", encoding="utf-8") as lf:
+                tf_calls = [json.loads(line) for line in lf if line.strip()]
+            plan_calls = [c for c in tf_calls if c.get("argv") and c["argv"][0] == "plan"]
+            self.assertEqual(len(plan_calls), 1, f"Expected 1 terraform plan call, got: {tf_calls}")
+            self.assertIn("acme-secret", plan_calls[0]["tf_var_jira_auth"])
+            self.assertNotIn("globex-secret", plan_calls[0]["tf_var_jira_auth"])
+            self.assertTrue(
+                any("deployments/acme/config/license_allocations.json" in arg for arg in plan_calls[0]["argv"]),
+                f"Expected acme license_allocations_path in terraform plan args: {plan_calls[0]['argv']}",
+            )
+
+            # Licence allocation files remain completely isolated
+            with open(os.path.join(acme_dir, "config", "license_allocations.json"), "r", encoding="utf-8") as f:
+                acme_lic = json.load(f)
+            with open(os.path.join(globex_dir, "config", "license_allocations.json"), "r", encoding="utf-8") as f:
+                globex_lic = json.load(f)
+            self.assertEqual(acme_lic["licensing_project"], "acme-prod")
+            self.assertEqual(globex_lic["licensing_project"], "globex-prod")
+
+    def test_deployments_runtime_artefacts_are_gitignored(self):
+        """Every runtime artefact path under deployments/<customer>/ must be matched by git check-ignore."""
+        ignored_paths = (
+            "deployments/acme/config/license_allocations.json",
+            "deployments/acme/terraform.tfvars",
+            "deployments/acme/terraform.tfvars.json",
+            "deployments/acme/terraform.tfstate",
+            "deployments/acme/.plans/foundation.tfplan",
+            "deployments/acme/.env.jira",
+            "deployments/acme/.env.workspace",
+            "deployments/acme/backend.hcl",
+        )
+        for rel_path in ignored_paths:
+            proc = subprocess.run(
+                ["git", "check-ignore", rel_path],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Expected git check-ignore '{rel_path}' to exit 0, got {proc.returncode} (stderr={proc.stderr})",
+            )
+
+    def test_root_level_deployment_unchanged(self):
+        """Root-level fixture (no --customer, no PRISM_CUSTOMER) must resolve root tfvars and tfstate identically to pre-Release 6."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("PRISM_CUSTOMER", None)
+                self.assertEqual(
+                    os.path.abspath(prism_config_module.resolve_deployment_dir(tmpdir)),
+                    os.path.abspath(tmpdir),
+                )
+
+            # Case 1: Root terraform.tfvars.json + root terraform.tfstate -> Stage 2
+            self._write_json(
+                os.path.join(tmpdir, "terraform.tfvars.json"),
+                {
+                    "customer_id": "rootcorp",
+                    "customer_name": "Root Corp",
+                    "company_domain": "rootcorp.com",
+                    "workspace_customer_id": "C03333333",
+                    "billing_account": "012345-6789AB-CDEF01",
+                    "environments": ["non-prod", "prod"],
+                    "enable_connectors": False,
+                },
+            )
+            self._write_json(
+                os.path.join(tmpdir, "terraform.tfstate"),
+                {
+                    "version": 4,
+                    "resources": [],
+                    "outputs": {
+                        "project_ids": {
+                            "value": {"non-prod": "rootcorp-non-prod", "prod": "rootcorp-prod"}
+                        }
+                    },
+                },
+            )
+
+            proc_json = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "status.py"),
+                    "--workdir",
+                    tmpdir,
+                    "--json",
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                ],
+                cwd=tmpdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                proc_json.returncode,
+                2,
+                f"Root-level Stage 2 status.py expected exit 2:\nSTDOUT:\n{proc_json.stdout}\nSTDERR:\n{proc_json.stderr}",
+            )
+            payload_json = json.loads(proc_json.stdout)
+            self.assertEqual(payload_json.get("phase"), 2)
+            self.assertEqual(payload_json.get("handoff_template"), "dwd")
+
+            # Case 2: Root legacy terraform.tfvars (no state) -> Stage 1
+            os.remove(os.path.join(tmpdir, "terraform.tfvars.json"))
+            os.remove(os.path.join(tmpdir, "terraform.tfstate"))
+            with open(os.path.join(tmpdir, "terraform.tfvars"), "w", encoding="utf-8") as f:
+                f.write(
+                    'customer_id = "rootcorp"\n'
+                    'customer_name = "Root Corp"\n'
+                    'company_domain = "rootcorp.com"\n'
+                    'workspace_customer_id = "C03333333"\n'
+                    'billing_account = "012345-6789AB-CDEF01"\n'
+                    'environments = ["non-prod", "prod"]\n'
+                    'enable_connectors = false\n'
+                )
+
+            proc_hcl = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "status.py"),
+                    "--workdir",
+                    tmpdir,
+                    "--json",
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                ],
+                cwd=tmpdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                proc_hcl.returncode,
+                0,
+                f"Root-level Stage 1 legacy tfvars status.py expected exit 0:\nSTDOUT:\n{proc_hcl.stdout}\nSTDERR:\n{proc_hcl.stderr}",
+            )
+            payload_hcl = json.loads(proc_hcl.stdout)
+            self.assertEqual(payload_hcl.get("phase"), 1)
+            self.assertEqual(payload_hcl.get("phase_name"), "foundation_apply")
+
+    def test_customer_id_rejects_path_traversal(self):
+        """Passing path traversal or invalid customer IDs must raise ValueError in resolve_deployment_dir and exit non-zero in status.py."""
+        invalid_ids = ("../escape", "foo/bar", "foo\\bar", "..", "/etc/passwd")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for bad_id in invalid_ids:
+                with self.assertRaises(ValueError, msg=f"resolve_deployment_dir must reject {bad_id!r}"):
+                    prism_config_module.resolve_deployment_dir(tmpdir, customer=bad_id)
+
+            for bad_id in ("../escape", "foo/bar"):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "status.py"),
+                        "--workdir",
+                        tmpdir,
+                        "--customer",
+                        bad_id,
+                        "--json",
+                        "--skip-auth-check",
+                        "--skip-tools-check",
+                    ],
+                    cwd=tmpdir,
+                    env=self._clean_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"status.py --customer {bad_id!r} must exit non-zero, got 0 (stdout={proc.stdout})",
+                )
+                self.assertNotIn(
+                    "unrecognized arguments",
+                    proc.stderr.lower(),
+                    f"status.py must recognise --customer and reject {bad_id!r} via validation, not argparse unknown-flag error: {proc.stderr}",
+                )
+
+    def test_backend_example_and_license_allocations_path_contract(self):
+        """backend.tf.example must declare backend 'gcs', main.tf must keep ${path.module}/config/license_allocations.json default, and AGENTS.md <= 150 lines."""
+        # 1. backend.tf.example exists and declares backend "gcs"
+        backend_example = os.path.join(REPO_ROOT, "backend.tf.example")
+        self.assertTrue(os.path.isfile(backend_example), "Expected backend.tf.example at repo root")
+        with open(backend_example, "r", encoding="utf-8") as f:
+            backend_content = f.read()
+        self.assertRegex(
+            backend_content,
+            r'backend\s+"gcs"\s*\{',
+            "backend.tf.example must declare a 'backend \"gcs\"' block",
+        )
+
+        # 2. variables.tf declares license_allocations_path defaulting to ""
+        with open(os.path.join(REPO_ROOT, "variables.tf"), "r", encoding="utf-8") as f:
+            variables_content = f.read()
+        var_match = re.search(
+            r'variable\s+"license_allocations_path"\s*\{.*?\n\}',
+            variables_content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(var_match, "variables.tf must declare variable 'license_allocations_path'")
+        self.assertRegex(
+            var_match.group(0),
+            r'default\s*=\s*""',
+            "variable 'license_allocations_path' must default to empty string \"\"",
+        )
+
+        # 3. main.tf local_file.license_allocations preserves ${path.module}/config/license_allocations.json default
+        with open(os.path.join(REPO_ROOT, "main.tf"), "r", encoding="utf-8") as f:
+            main_content = f.read()
+        lf_match = re.search(
+            r'resource\s+"local_file"\s+"license_allocations"\s*\{.*?\n\}',
+            main_content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(lf_match, "resource local_file.license_allocations not found in main.tf")
+        lf_block = lf_match.group(0)
+        self.assertIn(
+            "var.license_allocations_path",
+            lf_block,
+            "local_file.license_allocations must reference var.license_allocations_path",
+        )
+        self.assertIn(
+            '"${path.module}/config/license_allocations.json"',
+            lf_block,
+            "local_file.license_allocations must preserve ${path.module}/config/license_allocations.json as default",
+        )
+
+        # 4. AGENTS.md line count <= 150
+        agents_md = os.path.join(REPO_ROOT, "AGENTS.md")
+        with open(agents_md, "r", encoding="utf-8") as f:
+            line_count = sum(1 for _ in f)
+        self.assertLessEqual(
+            line_count,
+            150,
+            f"AGENTS.md exceeds 150-line budget ({line_count} lines)",
+        )
+
+    def test_dwd_checklist_scopes_terraform_state_per_customer(self):
+        """status.py --dwd-checklist must pass -state=<workdir>/deployments/<customer>/terraform.tfstate when --customer is set and backend.tf is absent, and omit -state when backend.tf exists or --customer is omitted."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workdir = os.path.join(tmpdir, "work")
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(os.path.join(workdir, "deployments", "acme"), exist_ok=True)
+            os.makedirs(stub_dir, exist_ok=True)
+
+            tf_log = os.path.join(tmpdir, "tf_output_calls.jsonl")
+            gcloud_stub = os.path.join(stub_dir, "gcloud")
+            with open(gcloud_stub, "w", encoding="utf-8") as f:
+                f.write(f"#!{sys.executable}\nimport sys\nsys.exit(1)\n")
+            os.chmod(gcloud_stub, 0o755)
+            tf_stub = os.path.join(stub_dir, "terraform")
+            with open(tf_stub, "w", encoding="utf-8") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    f"log_file = {tf_log!r}\n"
+                    "argv = sys.argv[1:]\n"
+                    "with open(log_file, 'a', encoding='utf-8') as lf:\n"
+                    "    lf.write(json.dumps(argv) + '\\n')\n"
+                    "if argv and argv[0] == 'output':\n"
+                    "    print(json.dumps({'prod': {'project_id': 'acme-prod'}}))\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(0)\n"
+                )
+            os.chmod(tf_stub, 0o755)
+
+            status_script = os.path.join(REPO_ROOT, "scripts", "status.py")
+
+            def _run_dwd(extra_args):
+                if os.path.exists(tf_log):
+                    os.remove(tf_log)
+                proc = subprocess.run(
+                    [sys.executable, status_script, "--dwd-checklist", "--workdir", workdir] + extra_args,
+                    cwd=workdir,
+                    env=self._clean_env(stub_dir=stub_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"status.py --dwd-checklist {extra_args} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+                with open(tf_log, "r", encoding="utf-8") as lf:
+                    calls = [json.loads(line) for line in lf if line.strip()]
+                output_calls = [c for c in calls if c and c[0] == "output"]
+                self.assertEqual(len(output_calls), 1, f"Expected 1 terraform output call, got: {calls}")
+                return output_calls[0]
+
+            # 1. --customer acme without backend.tf -> passes -state=<workdir>/deployments/acme/terraform.tfstate
+            argv_acme = _run_dwd(["--customer", "acme"])
+            state_args = [a for a in argv_acme if a.startswith("-state=")]
+            self.assertEqual(
+                len(state_args),
+                1,
+                f"Expected -state=... for --customer acme without backend.tf, got: {argv_acme}",
+            )
+            expected_state = os.path.abspath(os.path.join(workdir, "deployments", "acme", "terraform.tfstate"))
+            actual_state = os.path.abspath(os.path.join(workdir, state_args[0].split("=", 1)[1]))
+            self.assertEqual(
+                actual_state,
+                expected_state,
+                f"Expected -state={expected_state}, got: {state_args[0]}",
+            )
+
+            # 2. Root deployment (no --customer, no backend.tf) -> does NOT pass -state
+            argv_root = _run_dwd([])
+            self.assertFalse(
+                any(a == "-state" or a.startswith("-state=") for a in argv_root),
+                f"Root --dwd-checklist must NOT pass -state, got: {argv_root}",
+            )
+
+            # 3. --customer acme WITH backend.tf present -> does NOT pass -state
+            with open(os.path.join(workdir, "backend.tf"), "w", encoding="utf-8") as bf:
+                bf.write('terraform {\n  backend "gcs" {}\n}\n')
+            argv_remote = _run_dwd(["--customer", "acme"])
+            self.assertFalse(
+                any(a == "-state" or a.startswith("-state=") for a in argv_remote),
+                f"--customer acme with backend.tf must NOT pass -state, got: {argv_remote}",
             )
 
 

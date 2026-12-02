@@ -521,7 +521,8 @@ def verify_project(project_id, location, token, expected_seats=None, silent=Fals
 
 def main():
     parser = argparse.ArgumentParser(description="Verify Gemini Enterprise provisioned components across environments.")
-    parser.add_argument("--config-file", default="config/license_allocations.json", help="Path to license allocations configuration file.")
+    parser.add_argument("--customer", default=None, help="Customer deployment ID (resolves paths under deployments/<customer>/).")
+    parser.add_argument("--config-file", default=None, help="Path to license allocations configuration file.")
     parser.add_argument("--tfvars-file", default=None, help="Path to terraform.tfvars.json or terraform.tfvars for detecting governance mode.")
     parser.add_argument("--governance-mode", choices=["none", "foundation"], help="Override GEAP governance mode check ('none' or 'foundation').")
     parser.add_argument("--project", help="Verify a single GCP project ID directly.")
@@ -530,7 +531,16 @@ def main():
     parser.add_argument("--json", action="store_true", help="Output verification summary in JSON format.")
 
     args = parser.parse_args()
-    effective_gov_mode = args.governance_mode or detect_governance_mode(args.tfvars_file)
+    try:
+        deploy_paths = _prism_config.resolve_deployment_paths(".", args.customer)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    config_file_explicit = args.config_file is not None
+    config_file = args.config_file if config_file_explicit else deploy_paths["license_allocations_file"]
+    tfvars_file = args.tfvars_file if args.tfvars_file is not None else deploy_paths["config_file"]
+    effective_gov_mode = args.governance_mode or detect_governance_mode(tfvars_file)
 
     try:
         max_wait_seconds = parse_duration(args.wait)
@@ -542,9 +552,9 @@ def main():
 
     if args.project:
         projects_to_verify.append({"project_id": args.project})
-    elif os.path.exists(args.config_file):
+    elif os.path.exists(config_file):
         try:
-            with open(args.config_file, "r") as f:
+            with open(config_file, "r") as f:
                 cfg = json.load(f)
                 args.location = cfg.get("location", args.location)
                 for item in cfg.get("allocations", []):
@@ -555,16 +565,21 @@ def main():
                             "seat_count": item.get("seat_count", 0)
                         })
         except Exception as e:
-            print(f"Error loading configuration file {args.config_file}: {e}", file=sys.stderr)
+            print(f"Error loading configuration file {config_file}: {e}", file=sys.stderr)
             sys.exit(1)
     else:
         # If user explicitly specified a non-existent config file:
-        if args.config_file != "config/license_allocations.json":
-            print(f"Error: Configuration file not found: {args.config_file}", file=sys.stderr)
+        if config_file_explicit:
+            print(f"Error: Configuration file not found: {config_file}", file=sys.stderr)
             sys.exit(1)
         # Fallback: query terraform outputs
         try:
-            tf_out = subprocess.check_output(["terraform", "output", "-json", "project_ids"], text=True)
+            tf_cmd = ["terraform", "output"]
+            active_customer = args.customer or os.environ.get("PRISM_CUSTOMER", "").strip() or None
+            if active_customer and not os.path.exists("backend.tf"):
+                tf_cmd.append(f"-state={deploy_paths['state_file']}")
+            tf_cmd.extend(["-json", "project_ids"])
+            tf_out = subprocess.check_output(tf_cmd, text=True)
             proj_map = json.loads(tf_out)
             for env, p_id in proj_map.items():
                 projects_to_verify.append({"project_id": p_id})

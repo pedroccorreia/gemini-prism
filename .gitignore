@@ -28,6 +28,16 @@ token*.json
 # Generated Runtime Configurations
 config/license_allocations.json
 !config/license_allocations.example.json
+deployments/**/config/license_allocations.json
+deployments/**/*.tfvars
+deployments/**/*.tfvars.json
+deployments/**/*.tfstate
+deployments/**/*.tfstate.*
+deployments/**/.plans/
+deployments/**/*.tfplan
+deployments/**/.env
+deployments/**/.env.*
+deployments/**/backend.hcl
 dist/
 
 # Python

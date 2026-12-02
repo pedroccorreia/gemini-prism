@@ -23,6 +23,11 @@ import sys
 import urllib.error
 import urllib.request
 
+try:
+    from scripts import _prism_config
+except ImportError:
+    import _prism_config
+
 
 def _http_timeout():
     raw = os.environ.get("PRISM_HTTP_TIMEOUT_SECONDS", "").strip()
@@ -93,9 +98,11 @@ def _assistant_exists(base_url, resource_id, project, token):
         return None, f"Network error checking {url}: {exc}"
 
 
-def adopt_assistants(workdir=".", state_file=None):
+def adopt_assistants(workdir=".", state_file=None, customer=None):
     abs_workdir = os.path.abspath(workdir)
-    resolved_state = state_file or os.path.join(abs_workdir, "terraform.tfstate")
+    active_customer = customer or os.environ.get("PRISM_CUSTOMER", "").strip() or None
+    deploy_dir = _prism_config.resolve_deployment_dir(abs_workdir, active_customer)
+    resolved_state = state_file or os.path.join(deploy_dir, "terraform.tfstate")
 
     if not os.path.exists(resolved_state):
         return 0
@@ -183,8 +190,12 @@ def adopt_assistants(workdir=".", state_file=None):
             continue
 
         address = f'google_discovery_engine_assistant.default["{env_key}"]'
+        cmd = ["terraform", "import"]
+        if active_customer and not os.path.exists(os.path.join(abs_workdir, "backend.tf")):
+            cmd.append(f"-state={resolved_state}")
+        cmd.extend([address, resource_id])
         proc = subprocess.run(
-            ["terraform", "import", address, resource_id],
+            cmd,
             cwd=abs_workdir,
         )
         if proc.returncode != 0:
@@ -207,12 +218,22 @@ def main():
         help="Root directory of the Terraform repository (default: '.').",
     )
     parser.add_argument(
+        "--customer",
+        default=None,
+        help="Customer deployment ID (resolves state under deployments/<customer>/terraform.tfstate).",
+    )
+    parser.add_argument(
         "--state-file",
         default=None,
-        help="Optional path to terraform.tfstate (default: <workdir>/terraform.tfstate).",
+        help="Optional path to terraform.tfstate (default: <deploy_dir>/terraform.tfstate).",
     )
     args = parser.parse_args()
-    sys.exit(adopt_assistants(workdir=args.workdir, state_file=args.state_file))
+    try:
+        rc = adopt_assistants(workdir=args.workdir, state_file=args.state_file, customer=args.customer)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

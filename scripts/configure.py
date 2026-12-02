@@ -1410,13 +1410,22 @@ def main():
     parser.add_argument("--set", action="append", default=[], help="Set variable key=value (can be used multiple times).")
     parser.add_argument("--enable-connectors", action="store_true", help="Stage 2 helper: Validate prerequisites and flip enable_* = true.")
     parser.add_argument("--workdir", default=".", help="Root directory of Terraform configuration.")
+    parser.add_argument("--customer", default=None, help="Customer deployment ID (resolves paths under deployments/<customer>/).")
     parser.add_argument("--tfvars-file", help="Path to terraform.tfvars.json or terraform.tfvars file override.")
     parser.add_argument("--import-hcl", help="Import a legacy HCL terraform.tfvars file into terraform.tfvars.json (preserving a .bak backup).")
     parser.add_argument("--state-file", help="Path to terraform.tfstate file override.")
     parser.add_argument("--non-interactive", action="store_true", help="Force non-interactive mode.")
 
     args = parser.parse_args()
-    workdir = os.path.abspath(args.workdir)
+    abs_workdir = os.path.abspath(args.workdir)
+    try:
+        workdir = _prism_config.resolve_deployment_dir(abs_workdir, args.customer)
+    except ValueError as e:
+        if args.json:
+            print(json.dumps({"status": "error", "message": str(e)}, indent=2))
+        else:
+            print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     tfvars_path = os.path.abspath(args.tfvars_file) if args.tfvars_file else _prism_config.resolve_config_path(workdir)
     state_path = os.path.abspath(args.state_file) if args.state_file else os.path.join(workdir, "terraform.tfstate")
 
@@ -1425,6 +1434,7 @@ def main():
         hcl_src = os.path.abspath(args.import_hcl)
         json_dst = os.path.abspath(args.tfvars_file) if args.tfvars_file else os.path.join(workdir, "terraform.tfvars.json")
         try:
+            os.makedirs(os.path.dirname(json_dst) or workdir, exist_ok=True)
             imported = _prism_config.import_hcl_to_json(hcl_src, json_path=json_dst, backup=True)
         except Exception as e:
             if args.json:
@@ -1579,6 +1589,7 @@ def main():
             skip_auth_check=True,
             skip_tools_check=True,
         )["phase"]
+        os.makedirs(os.path.dirname(tfvars_path) or workdir, exist_ok=True)
         _prism_config.save_config_updates(tfvars_path, updates, stage=stage, allow_enable=False, workdir=workdir)
 
         if args.json:
@@ -1687,6 +1698,7 @@ def main():
         chosen_feature_profile = interactive_single_select(prof_prompt_title, ADMIN_FEATURE_PROFILE_OPTIONS, current_feature_profile)
     wizard_updates["admin_feature_profile"] = chosen_feature_profile
 
+    os.makedirs(os.path.dirname(tfvars_path) or workdir, exist_ok=True)
     _prism_config.save_config_updates(tfvars_path, wizard_updates, stage=stage, allow_enable=False, workdir=workdir)
 
     print()

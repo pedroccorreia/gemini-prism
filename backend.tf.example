@@ -1,0 +1,17 @@
+# Opt-in GCS Remote State Backend with native GCS object locking.
+#
+# To opt in:
+#   1. Back up your local state first:
+#        cp terraform.tfstate terraform.tfstate.pre-gcs.bak
+#   2. Copy this template into place:
+#        cp backend.tf.example backend.tf
+#   3. Create deployments/<customer>/backend.hcl (gitignored) with:
+#        bucket = "your-prism-terraform-state-bucket"
+#        prefix = "prism/<customer>"
+#   4. Initialise and migrate state:
+#        terraform init -backend-config=deployments/<customer>/backend.hcl -migrate-state
+#
+# Keeping this file as .example leaves root-level local deployments unchanged.
+terraform {
+  backend "gcs" {}
+}

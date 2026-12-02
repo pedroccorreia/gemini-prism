@@ -185,7 +185,7 @@ output "people_directory_checklist" {
     for k, v in local.environments : k => {
       project_id          = google_project.projects[k].project_id
       collection_id       = coalesce(var.people_directory_config.collection_id, "people-directory-collection")
-      data_source         = coalesce(var.people_directory_config.data_source, "google_people_directory")
+      data_source         = local.effective_people_directory_data_source
       sync_mode           = (coalesce(var.people_directory_config.sync_mode, "PERIODIC") == "INCREMENTAL") ? "PERIODIC" : coalesce(var.people_directory_config.sync_mode, "PERIODIC")
       refresh_interval    = coalesce(var.people_directory_config.refresh_interval, "86400s")
       entities            = coalesce(var.people_directory_config.entities, ["users"])

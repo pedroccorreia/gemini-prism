@@ -578,7 +578,11 @@ class TestStatusPhaseDetection(unittest.TestCase):
         state_path = self._create_state(
             project_ids={"non-prod": "testcust-non-prod", "prod": "testcust-prod"},
             search_engines={"non-prod": "eng-1", "prod": "eng-2"},
-            assistants={"non-prod": "asst-1", "prod": "asst-2"}
+            assistants={"non-prod": "asst-1", "prod": "asst-2"},
+            connectors=[
+                "non-prod-google_mail", "non-prod-google_calendar", "non-prod-google_drive", "non-prod-google_chat",
+                "prod-google_mail", "prod-google_calendar", "prod-google_drive", "prod-google_chat",
+            ],
         )
 
         status = status_module.determine_status(
@@ -5346,6 +5350,914 @@ class TestRelease3HonestVerification(unittest.TestCase):
                     params_case2,
                     f"Case 2 (no client_id) PATCH actionParams must not send '{forbidden}': {params_case2}",
                 )
+
+
+class TestRelease4Stage34LoopClosure(unittest.TestCase):
+    """Release 4 (v1.7.0) Stage 3 & 4 loop closure: Workspace connector check, assistant adoption, user store bind + tfvars writeback, People Directory admin email preflight & outputs, dynamic DWD scopes."""
+
+    def _clean_env(self, stub_dir=None, extra=None):
+        env = os.environ.copy()
+        env.pop("GOOGLE_OAUTH_ACCESS_TOKEN", None)
+        for k in list(env.keys()):
+            if k.startswith("TF_VAR_") or k.startswith("PRISM_"):
+                env.pop(k, None)
+        if stub_dir:
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        if extra:
+            env.update(extra)
+        return env
+
+    def _create_gcloud_stub(self, stub_dir, token="dummy-r4-token"):
+        gcloud_stub = os.path.join(stub_dir, "gcloud")
+        script = (
+            "#!/usr/bin/env bash\n"
+            f'printf "%s\\n" "{token}"\n'
+            "exit 0\n"
+        )
+        with open(gcloud_stub, "w", encoding="utf-8") as f:
+            f.write(script)
+        os.chmod(gcloud_stub, 0o755)
+        return gcloud_stub
+
+    def _create_terraform_stub(self, stub_dir, log_file, plan_json=None):
+        tf_stub = os.path.join(stub_dir, "terraform")
+        default_plan = plan_json or {
+            "resource_changes": [
+                {
+                    "address": 'google_discovery_engine_assistant.default["non-prod"]',
+                    "type": "google_discovery_engine_assistant",
+                    "change": {"actions": ["update"]},
+                }
+            ]
+        }
+        script = (
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"log_path = {log_file!r}\n"
+            f"plan_payload = {default_plan!r}\n"
+            "argv = sys.argv[1:]\n"
+            "with open(log_path, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(argv) + '\\n')\n"
+            "if argv and argv[0] == 'plan':\n"
+            "    for arg in argv[1:]:\n"
+            "        if arg.startswith('-out='):\n"
+            "            out_path = arg.split('=', 1)[1]\n"
+            "            os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)\n"
+            "            with open(out_path, 'w', encoding='utf-8') as pf:\n"
+            "                pf.write('stub-plan')\n"
+            "    sys.exit(0)\n"
+            "if len(argv) >= 2 and argv[0] == 'show' and '-json' in argv:\n"
+            "    print(json.dumps(plan_payload))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        with open(tf_stub, "w", encoding="utf-8") as f:
+            f.write(script)
+        os.chmod(tf_stub, 0o755)
+        return tf_stub
+
+    def _start_server(self, handler_cls):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        thread.start()
+        return server, f"http://127.0.0.1:{server.server_port}"
+
+    def _read_tf_log(self, log_file):
+        if not os.path.exists(log_file):
+            return []
+        with open(log_file, "r", encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_stage3_checks_workspace_connectors_in_state(self):
+        """Stage 3 must stay at phase 3 when any Workspace connector key is missing from state, and advance to phase 4/5 once all 4 keys per env are present."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tfvars_path = os.path.join(tmpdir, "terraform.tfvars")
+            state_path = os.path.join(tmpdir, "terraform.tfstate")
+
+            with open(tfvars_path, "w", encoding="utf-8") as f:
+                f.write(
+                    'customer_id = "acmecorp"\n'
+                    'customer_name = "Acme Corp"\n'
+                    'company_domain = "acme.com"\n'
+                    'workspace_customer_id = "C09999999"\n'
+                    'billing_account = "012345-6789AB-CDEF01"\n'
+                    'environments = ["non-prod", "prod"]\n'
+                    'planned_connectors = ["workspace", "jira"]\n'
+                    'enable_connectors = true\n'
+                    'enable_jira_connector = true\n'
+                    'jira_config = {\n'
+                    '  instance_uri = "https://acme.atlassian.net"\n'
+                    '  data_source = "jira"\n'
+                    '}\n'
+                    'license_config_id = ""\n'
+                    'subscription_id = ""\n'
+                )
+
+            def _write_state(connector_keys):
+                state_data = {
+                    "version": 4,
+                    "terraform_version": "1.14.8",
+                    "resources": [
+                        {
+                            "type": "google_discovery_engine_data_connector",
+                            "name": "connectors",
+                            "instances": [
+                                {"index_key": ck, "attributes": {"data_source": ck.split("-")[-1]}}
+                                for ck in connector_keys
+                            ],
+                        }
+                    ],
+                    "outputs": {
+                        "project_ids": {"value": {"non-prod": "acmecorp-non-prod", "prod": "acmecorp-prod"}},
+                        "search_engine_names": {
+                            "value": {
+                                "non-prod": "projects/acmecorp-non-prod/locations/global/collections/default_collection/engines/eng-np",
+                                "prod": "projects/acmecorp-prod/locations/global/collections/default_collection/engines/eng-p",
+                            }
+                        },
+                        "assistant_names": {
+                            "value": {
+                                "non-prod": "projects/acmecorp-non-prod/locations/global/collections/default_collection/engines/eng-np/assistants/default_assistant",
+                                "prod": "projects/acmecorp-prod/locations/global/collections/default_collection/engines/eng-p/assistants/default_assistant",
+                            }
+                        },
+                        "data_connector_names": {
+                            "value": {ck: f"projects/p/locations/global/collections/{ck}/dataConnector" for ck in connector_keys}
+                        },
+                    },
+                }
+                with open(state_path, "w", encoding="utf-8") as sf:
+                    json.dump(state_data, sf)
+
+            # Missing non-prod-google_mail
+            missing_mail_keys = [
+                "non-prod-jira",
+                "prod-jira",
+                "non-prod-google_calendar",
+                "non-prod-google_drive",
+                "non-prod-google_chat",
+                "prod-google_mail",
+                "prod-google_calendar",
+                "prod-google_drive",
+                "prod-google_chat",
+            ]
+            _write_state(missing_mail_keys)
+
+            proc_missing = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "status.py"),
+                    "--json",
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                    "--workdir",
+                    tmpdir,
+                ],
+                cwd=tmpdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            payload_missing = json.loads(proc_missing.stdout)
+            self.assertEqual(
+                payload_missing.get("phase"),
+                3,
+                f"Missing non-prod-google_mail must hold status at phase 3, got: {payload_missing}",
+            )
+
+            # Now add non-prod-google_mail so all 4 Workspace connectors exist for every env
+            _write_state(missing_mail_keys + ["non-prod-google_mail"])
+            proc_complete = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "status.py"),
+                    "--json",
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                    "--workdir",
+                    tmpdir,
+                ],
+                cwd=tmpdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            payload_complete = json.loads(proc_complete.stdout)
+            self.assertIn(
+                payload_complete.get("phase"),
+                (4, 5),
+                f"With all 4 Workspace connectors + Jira present in state, expected phase 4 or 5, got: {payload_complete}",
+            )
+
+    def test_adopt_assistant_decision_table(self):
+        """adopt_assistant.py must import ONLY on (engine without assistant + HTTP 200), matching independent address/ID table for global and regional locations, and handle 404/403/500."""
+        adopt_script = os.path.join(REPO_ROOT, "scripts", "adopt_assistant.py")
+        self.assertTrue(os.path.exists(adopt_script), f"Expected adoption script at {adopt_script}")
+
+        # Independent oracle table (NOT derived from adopt_assistant.py)
+        oracle_cases = [
+            {
+                "label": "global",
+                "env": "non-prod",
+                "project": "acme-non-prod",
+                "location": "global",
+                "engine_id": "acme-non-prod-engine",
+                "expected_addr": 'google_discovery_engine_assistant.default["non-prod"]',
+                "expected_id": "projects/acme-non-prod/locations/global/collections/default_collection/engines/acme-non-prod-engine/assistants/default_assistant",
+            },
+            {
+                "label": "regional_us",
+                "env": "prod",
+                "project": "acme-prod",
+                "location": "us",
+                "engine_id": "acme-prod-engine",
+                "expected_addr": 'google_discovery_engine_assistant.default["prod"]',
+                "expected_id": "projects/acme-prod/locations/us/collections/default_collection/engines/acme-prod-engine/assistants/default_assistant",
+            },
+        ]
+
+        server_state = {"status": 200, "paths": []}
+
+        class _AssistantGetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                server_state["paths"].append(self.path)
+                code = server_state["status"]
+                body = json.dumps({"name": self.path} if code == 200 else {"error": {"code": code}}).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def _make_state(include_engine, include_assistant, case):
+            resources = []
+            if include_engine:
+                resources.append(
+                    {
+                        "type": "google_discovery_engine_search_engine",
+                        "name": "engines",
+                        "instances": [
+                            {
+                                "index_key": case["env"],
+                                "attributes": {
+                                    "project": case["project"],
+                                    "location": case["location"],
+                                    "collection_id": "default_collection",
+                                    "engine_id": case["engine_id"],
+                                },
+                            }
+                        ],
+                    }
+                )
+            if include_assistant:
+                resources.append(
+                    {
+                        "type": "google_discovery_engine_assistant",
+                        "name": "default",
+                        "instances": [
+                            {
+                                "index_key": case["env"],
+                                "attributes": {"assistant_id": "default_assistant"},
+                            }
+                        ],
+                    }
+                )
+            return {"version": 4, "resources": resources, "outputs": {}}
+
+        server, base_url = self._start_server(_AssistantGetHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                stub_dir = os.path.join(tmpdir, "stubs")
+                os.makedirs(stub_dir, exist_ok=True)
+                self._create_gcloud_stub(stub_dir)
+
+                def _run_case(state_obj, http_status):
+                    case_dir = tempfile.mkdtemp(dir=tmpdir)
+                    tf_log = os.path.join(case_dir, "tf.log")
+                    self._create_terraform_stub(stub_dir, tf_log)
+                    with open(os.path.join(case_dir, "terraform.tfstate"), "w", encoding="utf-8") as sf:
+                        json.dump(state_obj, sf)
+                    server_state["status"] = http_status
+                    server_state["paths"] = []
+                    env = self._clean_env(
+                        stub_dir,
+                        {
+                            "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                            "PRISM_HTTP_TIMEOUT_SECONDS": "5",
+                        },
+                    )
+                    proc = subprocess.run(
+                        [sys.executable, adopt_script, "--workdir", case_dir],
+                        cwd=case_dir,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    calls = self._read_tf_log(tf_log)
+                    imports = [c for c in calls if c and c[0] == "import"]
+                    return proc, imports, list(server_state["paths"])
+
+                # (a) No engine + 200 -> exit 0, no import
+                proc, imports, _ = _run_case(_make_state(False, False, oracle_cases[0]), 200)
+                self.assertEqual(proc.returncode, 0, f"No-engine case failed: {proc.stderr}")
+                self.assertEqual(imports, [], f"No-engine case must not import: {imports}")
+
+                # (c) Engine WITH assistant + 200 -> exit 0, no import
+                proc, imports, paths = _run_case(_make_state(True, True, oracle_cases[0]), 200)
+                self.assertEqual(proc.returncode, 0, f"Engine+assistant case failed: {proc.stderr}")
+                self.assertEqual(imports, [], f"Engine+assistant case must not import: {imports}")
+                self.assertEqual(paths, [], f"Engine+assistant case should skip HTTP GET: {paths}")
+
+                # (b) Engine WITHOUT assistant across global and regional fixtures
+                for case in oracle_cases:
+                    # HTTP 200 -> exit 0 + exact terraform import
+                    proc, imports, paths = _run_case(_make_state(True, False, case), 200)
+                    self.assertEqual(proc.returncode, 0, f"{case['label']} HTTP 200 failed: {proc.stderr}")
+                    self.assertEqual(
+                        imports,
+                        [["import", case["expected_addr"], case["expected_id"]]],
+                        f"{case['label']} recorded wrong import args: {imports}",
+                    )
+                    self.assertTrue(
+                        any(f"/locations/{case['location']}/" in p for p in paths),
+                        f"{case['label']} GET URL must include /locations/{case['location']}/, got: {paths}",
+                    )
+
+                    # HTTP 404 -> exit 0 + no import
+                    proc, imports, _ = _run_case(_make_state(True, False, case), 404)
+                    self.assertEqual(proc.returncode, 0, f"{case['label']} HTTP 404 must exit 0: {proc.stderr}")
+                    self.assertEqual(imports, [], f"{case['label']} HTTP 404 must not import: {imports}")
+
+                    # HTTP 403 and 500 -> exit non-zero + no import
+                    for err_code in (403, 500):
+                        proc, imports, _ = _run_case(_make_state(True, False, case), err_code)
+                        self.assertNotEqual(
+                            proc.returncode,
+                            0,
+                            f"{case['label']} HTTP {err_code} must exit non-zero",
+                        )
+                        self.assertEqual(
+                            imports,
+                            [],
+                            f"{case['label']} HTTP {err_code} must not import: {imports}",
+                        )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_make_plan_connectors_runs_adopt_before_plan_and_apply_does_not(self):
+        """make plan-connectors must run terraform import before plan -out; make apply-connectors must never run import."""
+        class _OkAssistantHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                body = json.dumps({"name": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server, base_url = self._start_server(_OkAssistantHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                workdir = os.path.join(tmpdir, "work")
+                stub_dir = os.path.join(tmpdir, "stubs")
+                os.makedirs(workdir, exist_ok=True)
+                os.makedirs(stub_dir, exist_ok=True)
+
+                os.symlink(os.path.join(REPO_ROOT, "scripts"), os.path.join(workdir, "scripts"))
+                shutil.copy2(os.path.join(REPO_ROOT, "Makefile"), os.path.join(workdir, "Makefile"))
+
+                tf_log = os.path.join(tmpdir, "tf_calls.jsonl")
+                self._create_gcloud_stub(stub_dir)
+                self._create_terraform_stub(stub_dir, tf_log)
+
+                with open(os.path.join(workdir, "terraform.tfvars"), "w", encoding="utf-8") as f:
+                    f.write(
+                        'customer_id = "acmecorp"\n'
+                        'customer_name = "Acme Corp"\n'
+                        'company_domain = "acme.com"\n'
+                        'workspace_customer_id = "C09999999"\n'
+                        'billing_account = "012345-6789AB-CDEF01"\n'
+                        'environments = ["non-prod"]\n'
+                        'enable_connectors = true\n'
+                    )
+
+                with open(os.path.join(workdir, "terraform.tfstate"), "w", encoding="utf-8") as sf:
+                    json.dump(
+                        {
+                            "version": 4,
+                            "resources": [
+                                {
+                                    "type": "google_discovery_engine_search_engine",
+                                    "name": "engines",
+                                    "instances": [
+                                        {
+                                            "index_key": "non-prod",
+                                            "attributes": {
+                                                "project": "acmecorp-non-prod",
+                                                "location": "global",
+                                                "collection_id": "default_collection",
+                                                "engine_id": "acmecorp-non-prod-engine",
+                                            },
+                                        }
+                                    ],
+                                }
+                            ],
+                            "outputs": {
+                                "project_ids": {"value": {"non-prod": "acmecorp-non-prod"}},
+                            },
+                        },
+                        sf,
+                    )
+
+                env = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "5",
+                    },
+                )
+
+                proc_plan = subprocess.run(
+                    ["make", "plan-connectors"],
+                    cwd=workdir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(
+                    proc_plan.returncode,
+                    0,
+                    f"make plan-connectors failed:\nSTDOUT:\n{proc_plan.stdout}\nSTDERR:\n{proc_plan.stderr}",
+                )
+
+                plan_calls = self._read_tf_log(tf_log)
+                import_indices = [i for i, c in enumerate(plan_calls) if c and c[0] == "import"]
+                plan_out_indices = [
+                    i
+                    for i, c in enumerate(plan_calls)
+                    if c and c[0] == "plan" and any(arg.startswith("-out=") for arg in c)
+                ]
+                self.assertTrue(import_indices, f"make plan-connectors did not record terraform import: {plan_calls}")
+                self.assertTrue(plan_out_indices, f"make plan-connectors did not record terraform plan -out: {plan_calls}")
+                self.assertLess(
+                    import_indices[0],
+                    plan_out_indices[0],
+                    f"terraform import must run BEFORE terraform plan -out, got order: {plan_calls}",
+                )
+
+                # Clear log and run apply-connectors; assert NO import is recorded
+                os.remove(tf_log)
+                proc_apply = subprocess.run(
+                    ["make", "apply-connectors"],
+                    cwd=workdir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(
+                    proc_apply.returncode,
+                    0,
+                    f"make apply-connectors failed:\nSTDOUT:\n{proc_apply.stdout}\nSTDERR:\n{proc_apply.stderr}",
+                )
+
+                apply_calls = self._read_tf_log(tf_log)
+                apply_imports = [c for c in apply_calls if c and c[0] == "import"]
+                self.assertEqual(
+                    apply_imports,
+                    [],
+                    f"make apply-connectors must NOT run terraform import, got: {apply_calls}",
+                )
+                self.assertTrue(
+                    any(c and c[0] == "apply" for c in apply_calls),
+                    f"make apply-connectors must invoke terraform apply, got: {apply_calls}",
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_status_names_engine_present_assistant_missing_condition(self):
+        """When engine + all enabled connectors exist in state but assistant_names is missing, status.py --json must report phase 3 and explicitly name default_assistant / assistant_adoption."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "terraform.tfvars"), "w", encoding="utf-8") as f:
+                f.write(
+                    'customer_id = "acmecorp"\n'
+                    'customer_name = "Acme Corp"\n'
+                    'company_domain = "acme.com"\n'
+                    'workspace_customer_id = "C09999999"\n'
+                    'billing_account = "012345-6789AB-CDEF01"\n'
+                    'environments = ["non-prod"]\n'
+                    'enable_connectors = true\n'
+                )
+
+            ws_keys = [
+                "non-prod-google_mail",
+                "non-prod-google_calendar",
+                "non-prod-google_drive",
+                "non-prod-google_chat",
+            ]
+            with open(os.path.join(tmpdir, "terraform.tfstate"), "w", encoding="utf-8") as sf:
+                json.dump(
+                    {
+                        "version": 4,
+                        "resources": [
+                            {
+                                "type": "google_discovery_engine_data_connector",
+                                "name": "connectors",
+                                "instances": [
+                                    {"index_key": ck, "attributes": {"data_source": ck.split("-")[-1]}}
+                                    for ck in ws_keys
+                                ],
+                            }
+                        ],
+                        "outputs": {
+                            "project_ids": {"value": {"non-prod": "acmecorp-non-prod"}},
+                            "search_engine_names": {
+                                "value": {
+                                    "non-prod": "projects/acmecorp-non-prod/locations/global/collections/default_collection/engines/eng-np"
+                                }
+                            },
+                            "assistant_names": {"value": {}},
+                            "data_connector_names": {
+                                "value": {ck: f"projects/p/locations/global/collections/{ck}/dataConnector" for ck in ws_keys}
+                            },
+                        },
+                    },
+                    sf,
+                )
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "status.py"),
+                    "--json",
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                    "--workdir",
+                    tmpdir,
+                ],
+                cwd=tmpdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload.get("phase"), 3, f"Expected phase 3, got: {payload}")
+            phase_name = str(payload.get("phase_name", "")).lower()
+            blockers_text = " ".join(str(b) for b in payload.get("blockers", [])).lower()
+            self.assertTrue(
+                ("assistant_adoption" in phase_name)
+                or ("default_assistant" in phase_name)
+                or ("default_assistant" in blockers_text)
+                or ("assistant_adoption" in blockers_text),
+                f"Expected phase_name or blockers to name default_assistant/assistant_adoption, got: {payload}",
+            )
+
+    def test_allocate_licenses_distribute_binds_user_store_and_writes_tfvars(self):
+        """allocate_licenses.py --distribute must PATCH default_user_store and write license_config_names to --tfvars-file."""
+        expected_cfg_name = "projects/123456789012/locations/global/licenseConfigs/lic-non-prod-01"
+        recorded = {"distributed": False, "patches": []}
+
+        class _LicenseFakeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send_json(self, code, payload):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if path == "/v1/projects/acmecorp-non-prod":
+                    self._send_json(200, {"projectNumber": "123456789012", "lifecycleState": "ACTIVE"})
+                elif "/billingAccountLicenseConfigs/" in path:
+                    self._send_json(200, {"licenseCount": "50", "availableLicenseCount": "40"})
+                elif path.endswith("/licenseConfigs"):
+                    if recorded["distributed"]:
+                        self._send_json(
+                            200,
+                            {
+                                "licenseConfigs": [
+                                    {
+                                        "name": expected_cfg_name,
+                                        "state": "ACTIVE",
+                                        "freeTrial": False,
+                                        "licenseCount": "5",
+                                    }
+                                ]
+                            },
+                        )
+                    else:
+                        self._send_json(200, {"licenseConfigs": []})
+                else:
+                    self._send_json(404, {"error": f"unexpected GET {self.path}"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                _ = self.rfile.read(length) if length > 0 else b""
+                if ":distributeLicenseConfig" in self.path:
+                    recorded["distributed"] = True
+                    self._send_json(200, {"done": True, "response": {"name": expected_cfg_name}})
+                else:
+                    self._send_json(404, {"error": f"unexpected POST {self.path}"})
+
+            def do_PATCH(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                recorded["patches"].append({"path": self.path, "body": body})
+                self._send_json(200, body)
+
+        server, base_url = self._start_server(_LicenseFakeHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                stub_dir = os.path.join(tmpdir, "stubs")
+                os.makedirs(stub_dir, exist_ok=True)
+                self._create_gcloud_stub(stub_dir)
+
+                cfg_path = os.path.join(tmpdir, "licenses.json")
+                tfvars_path = os.path.join(tmpdir, "terraform.tfvars")
+
+                with open(cfg_path, "w", encoding="utf-8") as cf:
+                    json.dump(
+                        {
+                            "billing_account": "012345-6789AB-CDEF01",
+                            "license_config_id": "billing-lic-001",
+                            "subscription_id": "sub-001",
+                            "licensing_project": "billing-central-proj",
+                            "location": "global",
+                            "allocations": [
+                                {
+                                    "environment": "non-prod",
+                                    "project_id": "acmecorp-non-prod",
+                                    "project_number": "123456789012",
+                                    "seat_count": 5,
+                                }
+                            ],
+                        },
+                        cf,
+                    )
+
+                with open(tfvars_path, "w", encoding="utf-8") as tf:
+                    tf.write('# Existing customer config\ncustomer_id = "acmecorp"\n')
+
+                env = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                        "PRISM_CRM_BASE_URL": base_url,
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "5",
+                    },
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "allocate_licenses.py"),
+                        "--distribute",
+                        "--config-file",
+                        cfg_path,
+                        "--tfvars-file",
+                        tfvars_path,
+                    ],
+                    cwd=tmpdir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"allocate_licenses.py --distribute failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+
+                # Assert PATCH userStores/default_user_store was received
+                user_store_patches = [
+                    p for p in recorded["patches"] if "/userStores/default_user_store" in p["path"]
+                ]
+                self.assertEqual(
+                    len(user_store_patches),
+                    1,
+                    f"Expected exactly 1 PATCH to userStores/default_user_store, got: {recorded['patches']}",
+                )
+                patch_body = user_store_patches[0]["body"]
+                self.assertEqual(patch_body.get("defaultLicenseConfig"), expected_cfg_name)
+                self.assertIs(patch_body.get("enableLicenseAutoRegister"), True)
+                self.assertIs(patch_body.get("enableExpiredLicenseAutoUpdate"), True)
+
+                # Assert license_config_names was written to tfvars while preserving existing content
+                with open(tfvars_path, "r", encoding="utf-8") as tf:
+                    tfvars_content = tf.read()
+                self.assertIn('customer_id = "acmecorp"', tfvars_content)
+                self.assertIn("license_config_names", tfvars_content)
+                self.assertIn(expected_cfg_name, tfvars_content)
+                parsed = status_module.parse_tfvars(tfvars_path)
+                self.assertEqual(
+                    parsed.get("license_config_names", {}).get("non-prod"),
+                    expected_cfg_name,
+                    f"Parsed tfvars missing expected license_config_names['non-prod']: {parsed}",
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_people_directory_requires_workspace_admin_email(self):
+        """configure.py --enable-connectors with planned_connectors=['people_directory'] must reject missing/placeholder workspace_admin_email and accept a valid email."""
+        configure_script = os.path.join(REPO_ROOT, "scripts", "configure.py")
+
+        def _run_enable(admin_email_line):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tfvars_path = os.path.join(tmpdir, "terraform.tfvars")
+                state_path = os.path.join(tmpdir, "terraform.tfstate")
+
+                with open(state_path, "w", encoding="utf-8") as sf:
+                    json.dump(
+                        {
+                            "version": 4,
+                            "resources": [],
+                            "outputs": {
+                                "project_ids": {"value": {"non-prod": "acmecorp-non-prod"}}
+                            },
+                        },
+                        sf,
+                    )
+
+                with open(tfvars_path, "w", encoding="utf-8") as tf:
+                    tf.write(
+                        'customer_id = "acmecorp"\n'
+                        'customer_name = "Acme Corp"\n'
+                        'company_domain = "acme.com"\n'
+                        'workspace_customer_id = "C09999999"\n'
+                        'billing_account = "012345-6789AB-CDEF01"\n'
+                        'environments = ["non-prod"]\n'
+                        'planned_connectors = ["people_directory"]\n'
+                        'enable_connectors = false\n'
+                        'enable_people_directory_connector = false\n'
+                        f"{admin_email_line}"
+                    )
+
+                proc = subprocess.run(
+                    [sys.executable, configure_script, "--enable-connectors", "--workdir", tmpdir],
+                    cwd=tmpdir,
+                    env=self._clean_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                updated = status_module.parse_tfvars(tfvars_path) or {}
+                return proc, updated
+
+        # Missing workspace_admin_email -> exit 1 naming workspace_admin_email
+        proc_missing, _ = _run_enable("")
+        self.assertEqual(proc_missing.returncode, 1, f"Expected exit 1 when workspace_admin_email is missing: {proc_missing.stdout}")
+        self.assertIn("workspace_admin_email", (proc_missing.stdout + proc_missing.stderr).lower())
+
+        # Placeholder workspace_admin_email -> exit 1 naming workspace_admin_email
+        proc_placeholder, _ = _run_enable('workspace_admin_email = "admin@example.com"\n')
+        self.assertEqual(proc_placeholder.returncode, 1, f"Expected exit 1 when workspace_admin_email is placeholder: {proc_placeholder.stdout}")
+        self.assertIn("workspace_admin_email", (proc_placeholder.stdout + proc_placeholder.stderr).lower())
+
+        # Valid workspace_admin_email -> exit 0 and enables people_directory connector
+        proc_valid, updated = _run_enable('workspace_admin_email = "admin@acme.com"\n')
+        self.assertEqual(
+            proc_valid.returncode,
+            0,
+            f"Expected exit 0 with valid workspace_admin_email:\nSTDOUT:\n{proc_valid.stdout}\nSTDERR:\n{proc_valid.stderr}",
+        )
+        self.assertIs(updated.get("enable_people_directory_connector"), True)
+
+    def test_people_directory_output_and_dynamic_dwd_scopes_contract(self):
+        """outputs.tf and status.py must report native_cloud_identity for People Directory, and main.tf must derive local.dwd_scopes dynamically per connector."""
+        # 1. outputs.tf uses local.effective_people_directory_data_source
+        with open(os.path.join(REPO_ROOT, "outputs.tf"), "r", encoding="utf-8") as f:
+            outputs_content = f.read()
+        pd_match = re.search(
+            r'output\s+"people_directory_checklist"\s*\{.*?\n\}',
+            outputs_content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(pd_match, "output people_directory_checklist not found in outputs.tf")
+        pd_block = pd_match.group(0)
+        self.assertIn(
+            "local.effective_people_directory_data_source",
+            pd_block,
+            f"outputs.tf people_directory_checklist must use local.effective_people_directory_data_source:\n{pd_block}",
+        )
+        self.assertNotIn(
+            '"google_people_directory"',
+            pd_block,
+            "outputs.tf people_directory_checklist must not fall back to google_people_directory",
+        )
+
+        # 2. status.py --people-directory-checklist fallback defaults data_source to native_cloud_identity
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "terraform.tfvars"), "w", encoding="utf-8") as f:
+                f.write(
+                    'customer_id = "acmecorp"\n'
+                    'environments = ["non-prod"]\n'
+                )
+            # Point PATH to an empty stub dir so `terraform output` fails and exercises status.py fallback
+            empty_bin = os.path.join(tmpdir, "nobin")
+            os.makedirs(empty_bin, exist_ok=True)
+            env = self._clean_env()
+            env["PATH"] = empty_bin
+            proc = subprocess.run(
+                [sys.executable, os.path.join(REPO_ROOT, "scripts", "status.py"), "--people-directory-checklist"],
+                cwd=tmpdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"status.py --people-directory-checklist failed: {proc.stderr}")
+            checklist = json.loads(proc.stdout)
+            self.assertEqual(
+                checklist.get("non-prod", {}).get("data_source"),
+                "native_cloud_identity",
+                f"status.py people_directory_checklist must default data_source to native_cloud_identity, got: {checklist}",
+            )
+
+        # 3. main.tf derives local.dwd_scopes dynamically per connector (not a static 12-item list)
+        with open(os.path.join(REPO_ROOT, "main.tf"), "r", encoding="utf-8") as f:
+            main_content = f.read()
+
+        dwd_match = re.search(
+            r'dwd_scopes\s*=\s*(.*?)(?=\n\s*\n\s*[a-zA-Z0-9_]+\s*=|\n\s*#|\n\})',
+            main_content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(dwd_match, "local.dwd_scopes definition not found in main.tf")
+        dwd_expr = dwd_match.group(1)
+
+        # Must be dynamically derived (not a plain static [...] literal)
+        self.assertFalse(
+            dwd_expr.lstrip().startswith("["),
+            f"local.dwd_scopes must be derived dynamically per connector, not a static list:\n{dwd_expr}",
+        )
+        self.assertIn("distinct(", dwd_expr, "local.dwd_scopes should deduplicate dynamic scopes with distinct()")
+
+        # Independent scope oracle table: each connector key & its exact required OAuth scopes must appear in the derivation
+        expected_scope_oracle = {
+            "google_mail": ["https://www.googleapis.com/auth/gmail.readonly"],
+            "google_calendar": ["https://www.googleapis.com/auth/calendar.readonly"],
+            "google_drive": ["https://www.googleapis.com/auth/drive.readonly"],
+            "google_chat": [
+                "https://www.googleapis.com/auth/chat.spaces.readonly",
+                "https://www.googleapis.com/auth/chat.messages.readonly",
+                "https://www.googleapis.com/auth/chat.memberships.readonly",
+            ],
+            "directory": [
+                "https://www.googleapis.com/auth/admin.directory.user.readonly",
+                "https://www.googleapis.com/auth/admin.directory.group.readonly",
+                "https://www.googleapis.com/auth/admin.directory.group.member.readonly",
+                "https://www.googleapis.com/auth/admin.directory.orgunit.readonly",
+                "https://www.googleapis.com/auth/admin.directory.userschema.readonly",
+                "https://www.googleapis.com/auth/directory.readonly",
+            ],
+        }
+        # Capture the wider DWD locals region in main.tf (in case helper locals like dwd_connector_scopes are defined right above dwd_scopes)
+        dwd_region_start = max(0, dwd_match.start() - 2500)
+        dwd_region_end = min(len(main_content), dwd_match.end() + 500)
+        dwd_region = main_content[dwd_region_start:dwd_region_end]
+
+        for conn_key in ("google_mail", "google_calendar", "google_drive", "google_chat"):
+            self.assertIn(
+                conn_key,
+                dwd_region,
+                f"Dynamic DWD scope derivation in main.tf must reference connector '{conn_key}'",
+            )
+        for scopes in expected_scope_oracle.values():
+            for scope_uri in scopes:
+                self.assertIn(
+                    scope_uri,
+                    dwd_region,
+                    f"Dynamic DWD scope derivation in main.tf missing required scope '{scope_uri}'",
+                )
+        self.assertIn(
+            "enable_people_directory_connector",
+            dwd_region,
+            "Dynamic DWD scope derivation in main.tf must account for enable_people_directory_connector",
+        )
 
 
 if __name__ == "__main__":

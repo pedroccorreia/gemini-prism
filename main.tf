@@ -750,21 +750,38 @@ locals {
     local.hubspot_connector_action_params
   )
 
-  # Domain-Wide Delegation OAuth scopes required for Workspace connectors & user directory
-  dwd_scopes = [
+  # Domain-Wide Delegation OAuth scopes derived dynamically from enabled/planned connectors
+  dwd_workspace_enabled        = var.enable_connectors || contains(var.planned_connectors, "workspace")
+  dwd_people_directory_enabled = var.enable_people_directory_connector || contains(var.planned_connectors, "people_directory")
+
+  dwd_directory_scopes = [
     "https://www.googleapis.com/auth/admin.directory.user.readonly",
     "https://www.googleapis.com/auth/admin.directory.group.readonly",
     "https://www.googleapis.com/auth/admin.directory.group.member.readonly",
     "https://www.googleapis.com/auth/admin.directory.orgunit.readonly",
     "https://www.googleapis.com/auth/admin.directory.userschema.readonly",
     "https://www.googleapis.com/auth/directory.readonly",
-    "https://www.googleapis.com/auth/gmail.readonly",
-    "https://www.googleapis.com/auth/calendar.readonly",
-    "https://www.googleapis.com/auth/drive.readonly",
-    "https://www.googleapis.com/auth/chat.spaces.readonly",
-    "https://www.googleapis.com/auth/chat.messages.readonly",
-    "https://www.googleapis.com/auth/chat.memberships.readonly"
   ]
+
+  dwd_workspace_connector_scopes = {
+    "google_mail"     = ["https://www.googleapis.com/auth/gmail.readonly"]
+    "google_calendar" = ["https://www.googleapis.com/auth/calendar.readonly"]
+    "google_drive"    = ["https://www.googleapis.com/auth/drive.readonly"]
+    "google_chat" = [
+      "https://www.googleapis.com/auth/chat.spaces.readonly",
+      "https://www.googleapis.com/auth/chat.messages.readonly",
+      "https://www.googleapis.com/auth/chat.memberships.readonly",
+    ]
+  }
+
+  dwd_scopes = distinct(flatten([
+    (local.dwd_workspace_enabled || local.dwd_people_directory_enabled) ? local.dwd_directory_scopes : [],
+    local.dwd_workspace_enabled ? [
+      for conn in ["google_mail", "google_calendar", "google_drive", "google_chat"] :
+      local.dwd_workspace_connector_scopes[conn]
+      if contains(var.workspace_connectors, conn)
+    ] : [],
+  ]))
 
 
   # Normalized optional parameters

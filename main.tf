@@ -23,10 +23,10 @@ locals {
       collection   = "gmail-collection"
       default_actions = [
         "send_message",
-        "reply_to_mail_message",
+        "reply",
+        "create_draft",
         "create_label",
-        "add_label_to_message",
-        "download_attachment"
+        "label_message"
       ]
     }
     "google_calendar" = {
@@ -34,8 +34,9 @@ locals {
       service      = "calendar-json.googleapis.com"
       collection   = "calendar-collection"
       default_actions = [
-        "create_calendar_event",
-        "update_calendar_event"
+        "create_event",
+        "update_event",
+        "respond_to_event"
       ]
     }
     "google_drive" = {
@@ -43,11 +44,10 @@ locals {
       service      = "drive.googleapis.com"
       collection   = "drive-collection"
       default_actions = [
-        "create_folder",
-        "copy_file_or_folder",
-        "upload_file",
+        "create_file",
+        "copy_file",
         "update_file",
-        "download_file"
+        "share_file"
       ]
     }
     "google_chat" = {
@@ -55,9 +55,11 @@ locals {
       service      = "chat.googleapis.com"
       collection   = "chat-collection"
       default_actions = [
-        "reply_to_thread",
-        "add_member_to_space",
-        "send_message"
+        "send_message",
+        "send_message_markdown",
+        "create_conversation",
+        "add_membership",
+        "add_reaction"
       ]
     }
   }

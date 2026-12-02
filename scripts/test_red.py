@@ -3109,14 +3109,24 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
         self.assertIn("workspace_actions_config =", example_content)
         self.assertIn("extra_data_store_ids =", example_content)
 
-        # Verify default action catalog contains key BAP actions (excluding unsupported google_chat create_space)
+        # Verify default action catalog contains key Discovery Engine v2.0 BAP actions (excluding unsupported google_chat create_space)
         for expected_action in [
-            "create_calendar_event",
-            "update_calendar_event",
             "send_message",
-            "reply_to_thread",
-            "add_member_to_space",
-            "create_folder",
+            "reply",
+            "create_draft",
+            "create_label",
+            "label_message",
+            "create_event",
+            "update_event",
+            "respond_to_event",
+            "create_file",
+            "copy_file",
+            "update_file",
+            "share_file",
+            "send_message_markdown",
+            "create_conversation",
+            "add_membership",
+            "add_reaction",
         ]:
             self.assertIn(f'"{expected_action}"', main_content)
         chat_match = re.search(
@@ -3127,7 +3137,13 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
         self.assertIsNotNone(chat_match, "google_chat default_actions block not found in main.tf")
         chat_actions = re.findall(r'"([^"]+)"', chat_match.group(1))
         self.assertNotIn("create_space", chat_actions)
-        for required_chat_action in ("reply_to_thread", "add_member_to_space", "send_message"):
+        for required_chat_action in (
+            "send_message",
+            "send_message_markdown",
+            "create_conversation",
+            "add_membership",
+            "add_reaction",
+        ):
             self.assertIn(required_chat_action, chat_actions)
         # Confluence's create_space default action in variables.tf must remain untouched
         self.assertIn('"create_space"', vars_content)
@@ -3153,7 +3169,7 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
                     '  google_calendar = {\n'
                     '    collection_id = "calendar-actions-collection"\n'
                     '    enable_actions = true\n'
-                    '    enabled_actions = ["create_calendar_event", "update_calendar_event"]\n'
+                    '    enabled_actions = ["create_event", "update_event"]\n'
                     '  }\n'
                     '}\n'
                     'extra_data_store_ids = {\n'
@@ -3170,7 +3186,7 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
             self.assertFalse(wcfg.get("google_mail", {}).get("enable_actions"))
             self.assertEqual(wcfg.get("google_calendar", {}).get("collection_id"), "calendar-actions-collection")
             self.assertTrue(wcfg.get("google_calendar", {}).get("enable_actions"))
-            self.assertEqual(wcfg.get("google_calendar", {}).get("enabled_actions"), ["create_calendar_event", "update_calendar_event"])
+            self.assertEqual(wcfg.get("google_calendar", {}).get("enabled_actions"), ["create_event", "update_event"])
             extra_ds = parsed.get("extra_data_store_ids", {})
             self.assertEqual(extra_ds.get("non-prod"), ["ds-demo-bq", "ds-demo-gcs"])
 
@@ -3212,7 +3228,7 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
             "actionState": "ACTIVE",
             "connectorModes": ["FEDERATED", "ACTIONS"],
             "actionConfig": {"createBapConnection": True, "isActionConfigured": False},
-            "bapConfig": {"enabledActions": ["create_calendar_event", "update_calendar_event"]},
+            "bapConfig": {"enabledActions": ["create_event", "update_event"]},
             "entities": [{"entityName": "google_calendar"}],
         }
         res_pending = verify_module.check_data_connectors("test-proj", "global", "mock-token")
@@ -3230,7 +3246,7 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
             "actionConfig": {"isActionConfigured": True, "createBapConnection": True},
             "bapConfig": {
                 "supportedConnectorModes": ["ACTIONS"],
-                "enabledActions": ["create_calendar_event", "update_calendar_event"],
+                "enabledActions": ["create_event", "update_event"],
             },
             "entities": [{"entityName": "google_calendar"}],
         }
@@ -3355,8 +3371,14 @@ class TestIssue26WorkspaceActionsManagedOAuth(unittest.TestCase):
 
         self.assertNotIn("create_space", chat_actions)
         self.assertTrue(
-            {"reply_to_thread", "add_member_to_space", "send_message"}.issubset(chat_actions),
-            f"Expected Chat BAP actions missing from google_chat default_actions: {chat_actions}",
+            {
+                "send_message",
+                "send_message_markdown",
+                "create_conversation",
+                "add_membership",
+                "add_reaction",
+            }.issubset(chat_actions),
+            f"Expected Chat v2 BAP actions missing from google_chat default_actions: {chat_actions}",
         )
         # Confluence's create_space action in variables.tf must remain untouched
         self.assertIn('"create_space"', vars_content)
@@ -3552,6 +3574,196 @@ class TestIssue26WorkspaceActionsManagedOAuth(unittest.TestCase):
             self.assertGreater(data.get("phase", 0), 2, f"Expected status to advance past Stage 2: {data}")
             self.assertNotEqual(data.get("phase_name"), "workspace_actions_authorization")
             self.assertNotEqual(data.get("handoff_template"), "workspace_actions")
+
+
+class TestIssue28WorkspaceV2ActionIds(unittest.TestCase):
+    """Issue #28 regressions: Discovery Engine v2.0 PUBLIC_GA Workspace default_actions allowlists."""
+
+    V2_PUBLIC_GA_ALLOWLIST = {
+        "google_mail": {
+            "batch_label_messages",
+            "batch_label_threads",
+            "batch_unlabel_messages",
+            "batch_unlabel_threads",
+            "create_draft",
+            "create_filter",
+            "create_label",
+            "delete_filter",
+            "delete_label",
+            "forward",
+            "get_message_attachment",
+            "get_thread",
+            "label_message",
+            "label_thread",
+            "list_drafts",
+            "list_filters",
+            "list_labels",
+            "list_threads",
+            "reply",
+            "search_threads",
+            "send_message",
+            "unlabel_message",
+            "unlabel_thread",
+            "update_draft",
+            "update_label",
+        },
+        "google_calendar": {
+            "create_event",
+            "delete_event",
+            "get_event",
+            "list_calendars",
+            "list_events",
+            "respond_to_event",
+            "search_events",
+            "suggest_time",
+            "update_event",
+        },
+        "google_drive": {
+            "copy_file",
+            "create_file",
+            "download_file_content",
+            "get_file_metadata",
+            "get_file_permissions",
+            "googledocs_read_doc",
+            "googledocs_update_doc",
+            "googlesheets_get_spreadsheet",
+            "googlesheets_get_values",
+            "googlesheets_insert_dimension",
+            "googlesheets_update_formulas",
+            "googlesheets_update_spreadsheet",
+            "googlesheets_update_values",
+            "googleslides_read_presentation",
+            "googleslides_update_presentation",
+            "list_recent_files",
+            "list_shared_drives",
+            "read_file_content",
+            "search_files",
+            "share_file",
+            "trash_file",
+            "update_file",
+        },
+        "google_chat": {
+            "add_membership",
+            "add_reaction",
+            "create_conversation",
+            "list_memberships",
+            "list_messages",
+            "list_messages_markdown",
+            "remove_membership",
+            "remove_reaction",
+            "search_conversations",
+            "search_messages",
+            "send_message",
+            "send_message_markdown",
+            "update_membership",
+        },
+    }
+
+    REJECTED_V1_ACTION_IDS = {
+        "create_folder",
+        "copy_file_or_folder",
+        "upload_file",
+        "download_file",
+        "reply_to_mail_message",
+        "add_label_to_message",
+        "download_attachment",
+        "reply_to_thread",
+        "add_member_to_space",
+        "create_space",
+        "create_calendar_event",
+        "update_calendar_event",
+    }
+
+    DEPRECATED_OR_INTERNAL_ACTION_IDS = {
+        "get_form",
+        "update_form",
+        "get_notification_settings",
+        "update_notification_settings",
+    }
+
+    @classmethod
+    def _parse_connector_meta_default_actions(cls, main_content):
+        block = TestIssue26WorkspaceActionsManagedOAuth._extract_hcl_local_block(
+            main_content, "connector_meta"
+        )
+        if block is None:
+            return None, {}
+
+        actions_by_connector = {}
+        entry_pattern = re.compile(
+            r'"([^"]+)"\s*=\s*\{(.*?default_actions\s*=\s*\[(.*?)\].*?)\}',
+            re.DOTALL,
+        )
+        for match in entry_pattern.finditer(block):
+            connector_key = match.group(1)
+            list_body = match.group(3)
+            # Strip line comments before extracting quoted action IDs
+            cleaned = re.sub(r"(?:#|//).*$", "", list_body, flags=re.MULTILINE)
+            actions_by_connector[connector_key] = re.findall(r'"([^"]+)"', cleaned)
+        return block, actions_by_connector
+
+    def test_connector_meta_default_actions_are_valid_v2_public_ga_subsets(self):
+        """Every connector default_actions list in local.connector_meta must be a non-empty subset of its v2.0 PUBLIC_GA allowlist."""
+        with open(os.path.join(REPO_ROOT, "main.tf"), "r", encoding="utf-8") as f:
+            main_content = f.read()
+
+        block, parsed = self._parse_connector_meta_default_actions(main_content)
+        self.assertIsNotNone(block, "local.connector_meta block not found in main.tf")
+
+        expected_connectors = set(self.V2_PUBLIC_GA_ALLOWLIST.keys())
+        self.assertEqual(
+            set(parsed.keys()),
+            expected_connectors,
+            f"Unexpected connectors in local.connector_meta: {sorted(parsed.keys())}",
+        )
+
+        for connector, allowlist in self.V2_PUBLIC_GA_ALLOWLIST.items():
+            actions = parsed[connector]
+            self.assertTrue(
+                len(actions) > 0,
+                f"default_actions for {connector} in local.connector_meta must be non-empty",
+            )
+            self.assertEqual(
+                len(actions),
+                len(set(actions)),
+                f"Duplicate action IDs in {connector} default_actions: {actions}",
+            )
+            invalid = sorted(set(actions) - allowlist)
+            self.assertEqual(
+                invalid,
+                [],
+                f"{connector} default_actions contains non-v2.0 PUBLIC_GA action IDs: {invalid}",
+            )
+
+    def test_connector_meta_excludes_rejected_v1_and_deprecated_action_ids(self):
+        """local.connector_meta must not contain any rejected v1 or deprecated/internal action IDs."""
+        with open(os.path.join(REPO_ROOT, "main.tf"), "r", encoding="utf-8") as f:
+            main_content = f.read()
+
+        block, parsed = self._parse_connector_meta_default_actions(main_content)
+        self.assertIsNotNone(block, "local.connector_meta block not found in main.tf")
+
+        forbidden_ids = self.REJECTED_V1_ACTION_IDS | self.DEPRECATED_OR_INTERNAL_ACTION_IDS
+        all_configured_actions = {
+            action for actions in parsed.values() for action in actions
+        }
+
+        present_in_actions = sorted(all_configured_actions & forbidden_ids)
+        self.assertEqual(
+            present_in_actions,
+            [],
+            f"Forbidden v1/deprecated action IDs found in default_actions: {present_in_actions}",
+        )
+
+        # Also guard against forbidden action IDs appearing anywhere as string literals in local.connector_meta
+        cleaned_block = re.sub(r"(?:#|//).*$", "", block, flags=re.MULTILINE)
+        block_literals = set(re.findall(r'"([^"]+)"', cleaned_block))
+        present_in_block = sorted(block_literals & forbidden_ids)
+        self.assertEqual(
+            present_in_block,
+            [],
+            f"Forbidden v1/deprecated action IDs found in local.connector_meta: {present_in_block}",
+        )
 
 
 class TestMarketingCatalogAndPackager(unittest.TestCase):

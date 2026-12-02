@@ -445,10 +445,10 @@ class TestStatusPhaseDetection(unittest.TestCase):
         self.assertIn("No active Google Cloud credentials", status["blockers"][0])
 
     def test_status_legacy_workspace_state_triggers_mismatch(self):
-        """Workspace legacy state file with rwg-* projects must trigger state mismatch against fresh tfvars."""
-        legacy_state_path = os.path.join(REPO_ROOT, "terraform.tfstate")
-        if not os.path.exists(legacy_state_path):
-            return  # skip if running in environment where state was pruned
+        """Legacy state fixture with foreign projects must trigger state mismatch against fresh tfvars."""
+        legacy_state_path = self._create_state(
+            foreign_projects=["legacy-workspace-non-prod", "legacy-workspace-prod"]
+        )
 
         tfvars_path = self._create_tfvars({
             "customer_id": "testcust",
@@ -460,7 +460,7 @@ class TestStatusPhaseDetection(unittest.TestCase):
         })
 
         status = status_module.determine_status(
-            workdir=REPO_ROOT,
+            workdir=self.temp_dir.name,
             tfvars_path=tfvars_path,
             state_path=legacy_state_path,
             skip_auth_check=True
@@ -2680,7 +2680,7 @@ class TestBranchAndIssueContracts(unittest.TestCase):
             self.assertIn(heading, content, f"Heading '{heading}' missing from issue 05 spec")
 
     def test_create_github_issues_script_registration_and_args(self):
-        """create_github_issues.sh must declare ISSUES['05'], support targeted args, and reject invalid keys."""
+        """create_github_issues.sh must default to dry-run on both gh and curl paths, require --publish, and validate args."""
         script_path = os.path.join(REPO_ROOT, "scripts", "create_github_issues.sh")
         self.assertTrue(os.path.isfile(script_path), f"Script not found at {script_path}")
         self.assertTrue(os.access(script_path, os.X_OK), "create_github_issues.sh must be executable")
@@ -2689,38 +2689,144 @@ class TestBranchAndIssueContracts(unittest.TestCase):
             content = f.read()
         self.assertIn('ISSUES["05"]', content, "ISSUES['05'] not registered in create_github_issues.sh")
 
-        # Test targeted argument "05"
-        proc_05 = subprocess.run(
-            ["bash", script_path, "05"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True
-        )
-        self.assertEqual(proc_05.returncode, 0)
-        self.assertIn("05_interactive_connector_onboarding.md", proc_05.stdout)
-        self.assertIn("feat(onboarding)", proc_05.stdout)
-        self.assertNotIn("01_confluence_connector.md", proc_05.stdout)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_dir = os.path.join(tmpdir, "stubs")
+            gh_config_dir = os.path.join(tmpdir, "gh_config")
+            os.makedirs(stub_dir, exist_ok=True)
+            os.makedirs(gh_config_dir, exist_ok=True)
 
-        # Test targeted argument "5" (unpadded numeric)
-        proc_5 = subprocess.run(
-            ["bash", script_path, "5"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True
-        )
-        self.assertEqual(proc_5.returncode, 0)
-        self.assertIn("05_interactive_connector_onboarding.md", proc_5.stdout)
-        self.assertNotIn("01_confluence_connector.md", proc_5.stdout)
+            gh_log = os.path.join(tmpdir, "gh.log")
+            curl_log = os.path.join(tmpdir, "curl.log")
 
-        # Test invalid argument "99"
-        proc_99 = subprocess.run(
-            ["bash", script_path, "99"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True
-        )
-        self.assertEqual(proc_99.returncode, 1)
-        self.assertIn("Unknown issue key '99'", proc_99.stderr)
+            gh_stub = os.path.join(stub_dir, "gh")
+            with open(gh_stub, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    'printf "%s\\n" "$*" >> "${STUB_GH_LOG}"\n'
+                    'if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then\n'
+                    '  exit "${STUB_GH_AUTH_EXIT:-0}"\n'
+                    "fi\n"
+                    "exit 0\n"
+                )
+            os.chmod(gh_stub, 0o755)
+
+            curl_stub = os.path.join(stub_dir, "curl")
+            with open(curl_stub, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    'printf "%s\\n" "$*" >> "${STUB_CURL_LOG}"\n'
+                    "exit 0\n"
+                )
+            os.chmod(curl_stub, 0o755)
+
+            def make_env(gh_auth_exit):
+                base_path = os.environ.get("PATH", "/usr/bin:/bin")
+                env = {
+                    "PATH": f"{stub_dir}:{base_path}",
+                    "HOME": tmpdir,
+                    "GH_CONFIG_DIR": gh_config_dir,
+                    "GITHUB_TOKEN": "dummy-non-real-github-token",
+                    "GH_TOKEN": "dummy-non-real-gh-token",
+                    "STUB_GH_LOG": gh_log,
+                    "STUB_CURL_LOG": curl_log,
+                    "STUB_GH_AUTH_EXIT": str(gh_auth_exit),
+                }
+                return env
+
+            def reset_logs():
+                for log_file in (gh_log, curl_log):
+                    with open(log_file, "w", encoding="utf-8") as f:
+                        f.write("")
+
+            def read_log(log_file):
+                if not os.path.exists(log_file):
+                    return ""
+                with open(log_file, "r", encoding="utf-8") as f:
+                    return f.read()
+
+            # Verify stubs shadow any real gh/curl binaries on PATH
+            env_gh = make_env(gh_auth_exit=0)
+            which_proc = subprocess.run(
+                ["bash", "-c", "command -v gh && command -v curl"],
+                cwd=REPO_ROOT,
+                env=env_gh,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            resolved_bins = [line.strip() for line in which_proc.stdout.splitlines() if line.strip()]
+            self.assertEqual(resolved_bins, [gh_stub, curl_stub])
+
+            # 1. Dry-run default (no --publish) on BOTH paths: (a) gh auth status=0 and (b) gh auth status=1 (curl fallback)
+            for label, auth_exit in (("gh-path", 0), ("curl-path", 1)):
+                env = make_env(gh_auth_exit=auth_exit)
+                reset_logs()
+
+                # Targeted argument "05"
+                proc_05 = subprocess.run(
+                    ["bash", script_path, "05"],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc_05.returncode, 0, f"{label} '05' failed: {proc_05.stderr}")
+                self.assertIn("05_interactive_connector_onboarding.md", proc_05.stdout)
+                self.assertIn("feat(onboarding)", proc_05.stdout)
+                self.assertNotIn("01_confluence_connector.md", proc_05.stdout)
+
+                # Targeted argument "5" (unpadded numeric)
+                proc_5 = subprocess.run(
+                    ["bash", script_path, "5"],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc_5.returncode, 0, f"{label} '5' failed: {proc_5.stderr}")
+                self.assertIn("05_interactive_connector_onboarding.md", proc_5.stdout)
+                self.assertNotIn("01_confluence_connector.md", proc_5.stdout)
+
+                # Invalid argument "99"
+                proc_99 = subprocess.run(
+                    ["bash", script_path, "99"],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc_99.returncode, 1)
+                self.assertIn("Unknown issue key '99'", proc_99.stderr)
+
+                # Assert zero publish calls on either stub during dry-run
+                self.assertNotIn("issue create", read_log(gh_log), f"{label} dry-run must not call gh issue create")
+                self.assertNotIn("POST", read_log(curl_log), f"{label} dry-run must not call curl POST")
+
+            # 2. Explicit --publish on path (a): gh auth status=0 -> gh records issue create
+            reset_logs()
+            proc_pub_gh = subprocess.run(
+                ["bash", script_path, "--publish", "05"],
+                cwd=REPO_ROOT,
+                env=make_env(gh_auth_exit=0),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_pub_gh.returncode, 0, f"--publish gh path failed: {proc_pub_gh.stderr}")
+            self.assertIn("issue create", read_log(gh_log))
+            self.assertNotIn("POST", read_log(curl_log))
+
+            # 3. Explicit --publish on path (b): gh auth status=1 -> curl records POST
+            reset_logs()
+            proc_pub_curl = subprocess.run(
+                ["bash", script_path, "--publish", "05"],
+                cwd=REPO_ROOT,
+                env=make_env(gh_auth_exit=1),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_pub_curl.returncode, 0, f"--publish curl path failed: {proc_pub_curl.stderr}")
+            self.assertIn("POST", read_log(curl_log))
+            self.assertNotIn("issue create", read_log(gh_log))
 
 
 class TestDataScrubbing(unittest.TestCase):
@@ -3621,6 +3727,288 @@ class TestEngineAssistantTierAndWebGrounding(unittest.TestCase):
         res_disabled = verify_module.check_assistant("acme-prod", "global", "mock-token")
         self.assertEqual(res_disabled[0][1], "ACTIVE")
         self.assertIn("Web Grounding: WEB_GROUNDING_TYPE_DISABLED", res_disabled[0][2])
+
+
+class TestRelease1Guardrails(unittest.TestCase):
+    """Release 1 (v1.5.1) guardrails: fail-closed corrupt state, status wording, --deep removal, bootstrap plan guard, CI parity."""
+
+    def _write_valid_tfvars(self, directory):
+        tfvars_path = os.path.join(directory, "terraform.tfvars")
+        with open(tfvars_path, "w", encoding="utf-8") as f:
+            f.write(
+                'customer_id = "testcust"\n'
+                'customer_name = "Test Customer"\n'
+                'company_domain = "testcust.org"\n'
+                'workspace_customer_id = "C09999999"\n'
+                'billing_account = "012345-6789AB-CDEF01"\n'
+                'environments = ["non-prod", "prod"]\n'
+            )
+        return tfvars_path
+
+    def test_corrupt_state_fails_closed_in_status_and_configure(self):
+        """Corrupt terraform.tfstate must fail closed in status.py (exit 1, phase 0, state_mismatch) and configure.py (stage 0)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tfvars_path = self._write_valid_tfvars(tmpdir)
+            corrupt_state_path = os.path.join(tmpdir, "terraform.tfstate")
+            with open(corrupt_state_path, "w", encoding="utf-8") as f:
+                f.write("{corrupt json: [unclosed")
+
+            # 1. status.py --json --skip-auth-check --skip-tools-check
+            status_proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "status.py"),
+                    "--json",
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                    "--workdir", tmpdir,
+                    "--tfvars-file", tfvars_path,
+                    "--state-file", corrupt_state_path,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(status_proc.returncode, 1, f"Expected exit 1, got {status_proc.returncode}: {status_proc.stderr}")
+            status_payload = json.loads(status_proc.stdout)
+            self.assertEqual(status_payload["phase"], 0)
+            self.assertEqual(status_payload["handoff_template"], "state_mismatch")
+
+            # 2. configure.py --check --json
+            cfg_proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "configure.py"),
+                    "--check",
+                    "--json",
+                    "--workdir", tmpdir,
+                    "--tfvars-file", tfvars_path,
+                    "--state-file", corrupt_state_path,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            cfg_payload = json.loads(cfg_proc.stdout)
+            self.assertEqual(cfg_payload["stage"], 0, f"Expected stage 0 on corrupt state, got {cfg_payload}")
+            self.assertNotEqual(cfg_payload["stage"], 1)
+
+    def test_status_make_command_and_docs_wording(self):
+        """make -n status ARGS=\"--json\" must succeed and operator docs must not contain 'make status --json'."""
+        make_proc = subprocess.run(
+            ["make", "-n", "status", 'ARGS=--json'],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(make_proc.returncode, 0, f"make -n status ARGS=\"--json\" failed: {make_proc.stderr}")
+
+        operator_docs = [
+            "AGENTS.md",
+            ".agent/workflows/deploy.md",
+            "README.md",
+            "RUNBOOK.md",
+            "GEMINI.md",
+            "PRACTITIONERS_GUIDE.md",
+            "docs/CONNECTORS_ROADMAP.md",
+        ]
+        for rel_path in operator_docs:
+            abs_path = os.path.join(REPO_ROOT, rel_path)
+            self.assertTrue(os.path.isfile(abs_path), f"Expected operator doc to exist: {rel_path}")
+            with open(abs_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertNotIn(
+                "make status --json",
+                content,
+                f"{rel_path} still contains broken 'make status --json' (must use 'make status ARGS=\"--json\"')",
+            )
+
+    def test_status_deep_flag_removed(self):
+        """scripts/status.py must reject --deep and omit it from --help."""
+        status_script = os.path.join(REPO_ROOT, "scripts", "status.py")
+
+        deep_proc = subprocess.run(
+            [sys.executable, status_script, "--deep"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(deep_proc.returncode, 0, "status.py --deep must exit non-zero")
+        self.assertIn("--deep", deep_proc.stderr)
+
+        help_proc = subprocess.run(
+            [sys.executable, status_script, "--help"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(help_proc.returncode, 0)
+        self.assertNotIn("--deep", help_proc.stdout)
+
+    def test_bootstrap_sh_enforces_saved_plan_and_plan_guard(self):
+        """bootstrap.sh must run init -> plan -out -> plan_guard -> apply <plan>, block on deletions, and avoid bare apply advice."""
+        bootstrap_script = os.path.join(REPO_ROOT, "bootstrap.sh")
+        self.assertTrue(os.path.isfile(bootstrap_script), f"bootstrap.sh not found at {bootstrap_script}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(stub_dir, exist_ok=True)
+
+            gcloud_stub = os.path.join(stub_dir, "gcloud")
+            with open(gcloud_stub, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    'printf "%s\\n" "$*" >> "${STUB_GCLOUD_LOG}"\n'
+                    'if [ "${1:-}" = "config" ] && [ "${2:-}" = "get-value" ]; then\n'
+                    '  echo "tester@example.com"\n'
+                    "fi\n"
+                    "exit 0\n"
+                )
+            os.chmod(gcloud_stub, 0o755)
+
+            terraform_stub = os.path.join(stub_dir, "terraform")
+            with open(terraform_stub, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    'printf "%s\\n" "$*" >> "${STUB_TF_LOG}"\n'
+                    'subcmd="${1:-}"\n'
+                    'if [ "${subcmd}" = "plan" ]; then\n'
+                    '  out_path=""\n'
+                    '  prev=""\n'
+                    '  for arg in "$@"; do\n'
+                    '    if [ "${prev}" = "-out" ]; then\n'
+                    '      out_path="${arg}"\n'
+                    '      prev=""\n'
+                    '    elif [[ "${arg}" == -out=* ]]; then\n'
+                    '      out_path="${arg#-out=}"\n'
+                    '    elif [ "${arg}" = "-out" ]; then\n'
+                    '      prev="-out"\n'
+                    "    fi\n"
+                    "  done\n"
+                    '  if [ -n "${out_path}" ]; then\n'
+                    '    mkdir -p "$(dirname "${out_path}")"\n'
+                    '    printf "FAKE_TFPLAN_BINARY\\n" > "${out_path}"\n'
+                    "  fi\n"
+                    "  exit 0\n"
+                    'elif [ "${subcmd}" = "show" ]; then\n'
+                    '  cat "${STUB_TF_PLAN_JSON}"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 0\n"
+                )
+            os.chmod(terraform_stub, 0o755)
+
+            def run_case(case_name, plan_obj):
+                case_dir = os.path.join(tmpdir, case_name)
+                os.makedirs(case_dir, exist_ok=True)
+                gcloud_log = os.path.join(case_dir, "gcloud.log")
+                tf_log = os.path.join(case_dir, "terraform.log")
+                plan_json_path = os.path.join(case_dir, "plan.json")
+                with open(plan_json_path, "w", encoding="utf-8") as f:
+                    json.dump(plan_obj, f)
+
+                env = os.environ.copy()
+                env.pop("ALLOW_DESTROY", None)
+                env["PATH"] = f"{stub_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+                env["BOOTSTRAP_PROJECT"] = "test-proj"
+                env["STUB_GCLOUD_LOG"] = gcloud_log
+                env["STUB_TF_LOG"] = tf_log
+                env["STUB_TF_PLAN_JSON"] = plan_json_path
+
+                which_proc = subprocess.run(
+                    ["bash", "-c", "command -v gcloud && command -v terraform"],
+                    cwd=case_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                resolved = [line.strip() for line in which_proc.stdout.splitlines() if line.strip()]
+                self.assertEqual(resolved, [gcloud_stub, terraform_stub])
+
+                proc = subprocess.run(
+                    ["bash", bootstrap_script],
+                    cwd=case_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                tf_calls = []
+                if os.path.exists(tf_log):
+                    with open(tf_log, "r", encoding="utf-8") as f:
+                        tf_calls = [line.strip() for line in f if line.strip()]
+                return proc, tf_calls
+
+            # Case 1: 0 deletions -> init, plan -out=<file>, show -json, apply <file>
+            safe_plan = {
+                "resource_changes": [
+                    {
+                        "address": 'google_project.projects["non-prod"]',
+                        "type": "google_project",
+                        "change": {"actions": ["create"]},
+                    }
+                ]
+            }
+            proc_safe, tf_calls_safe = run_case("case_safe", safe_plan)
+            self.assertEqual(
+                proc_safe.returncode,
+                0,
+                f"Expected safe bootstrap.sh to succeed, got {proc_safe.returncode}\nSTDOUT:\n{proc_safe.stdout}\nSTDERR:\n{proc_safe.stderr}",
+            )
+
+            subcmds = [c.split()[0] for c in tf_calls_safe]
+            self.assertIn("init", subcmds, f"Expected terraform init in {tf_calls_safe}")
+            self.assertIn("plan", subcmds, f"Expected terraform plan in {tf_calls_safe}")
+            self.assertIn("apply", subcmds, f"Expected terraform apply in {tf_calls_safe}")
+
+            init_idx = subcmds.index("init")
+            plan_idx = subcmds.index("plan")
+            apply_idx = subcmds.index("apply")
+            self.assertLess(init_idx, plan_idx, f"init must precede plan: {tf_calls_safe}")
+            self.assertLess(plan_idx, apply_idx, f"plan must precede apply: {tf_calls_safe}")
+
+            plan_call = tf_calls_safe[plan_idx]
+            out_match = re.search(r"-out(?:=|\s+)(\S+)", plan_call)
+            self.assertIsNotNone(out_match, f"terraform plan must specify -out=<file>: {plan_call}")
+            saved_plan_file = out_match.group(1)
+
+            apply_calls = [c for c in tf_calls_safe if c.split()[0] == "apply"]
+            for apply_call in apply_calls:
+                self.assertIn(
+                    saved_plan_file,
+                    apply_call,
+                    f"terraform apply must apply the saved plan file '{saved_plan_file}', got: {apply_call}",
+                )
+
+            self.assertNotIn(
+                "terraform apply",
+                proc_safe.stdout,
+                "bootstrap.sh next steps must not advise bare 'terraform apply'",
+            )
+
+            # Case 2: 1 deletion -> non-zero exit and NO terraform apply recorded
+            destructive_plan = {
+                "resource_changes": [
+                    {
+                        "address": 'google_project.projects["prod"]',
+                        "type": "google_project",
+                        "change": {"actions": ["delete"]},
+                    }
+                ]
+            }
+            proc_dest, tf_calls_dest = run_case("case_destructive", destructive_plan)
+            self.assertNotEqual(proc_dest.returncode, 0, "Destructive plan must cause bootstrap.sh to exit non-zero")
+            dest_subcmds = [c.split()[0] for c in tf_calls_dest]
+            self.assertIn("plan", dest_subcmds, f"Expected terraform plan before guard failure: {tf_calls_dest}")
+            self.assertNotIn("apply", dest_subcmds, f"terraform apply must NOT run on destructive plan: {tf_calls_dest}")
+
+    def test_ci_workflow_runs_marketing_assets_check(self):
+        """CI workflow .github/workflows/terraform.yml must run package_marketing_assets.py --check."""
+        ci_path = os.path.join(REPO_ROOT, ".github", "workflows", "terraform.yml")
+        self.assertTrue(os.path.isfile(ci_path), f"CI workflow not found at {ci_path}")
+        with open(ci_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("package_marketing_assets.py --check", content)
 
 
 if __name__ == "__main__":

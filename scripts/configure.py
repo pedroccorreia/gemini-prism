@@ -479,7 +479,10 @@ def parse_state(state_path):
         return None
     try:
         with open(state_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            if not isinstance(data, dict):
+                return {"_error": f"expected JSON object, got {type(data).__name__}"}
+            return data
     except Exception as e:
         return {"_error": str(e)}
 
@@ -506,7 +509,9 @@ def determine_stage(workdir=".", state_path=None, tfvars_path=None):
 
     actual_state = state_path or os.path.join(workdir, "terraform.tfstate")
     state = parse_state(actual_state)
-    if not state or "_error" in state:
+    if isinstance(state, dict) and "_error" in state:
+        return 0
+    if not state:
         return 1
 
     outputs = state.get("outputs", {})

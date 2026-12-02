@@ -34,6 +34,9 @@ jobs:
       - name: Terraform Validate
         run: terraform validate
 
+      - name: Check Marketing Assets
+        run: python3 scripts/package_marketing_assets.py --check
+
       - name: Run Test Harness
         id: test_harness
         run: |

@@ -3,7 +3,7 @@
 Autonomous agent protocol for Prism: provisioning Gemini Enterprise across customer environments.
 
 ## Start Here
-Execute `make status --json`. Act on `next_action`. Reference the matching stage in [RUNBOOK.md](RUNBOOK.md).
+Execute `make status ARGS="--json"`. Act on `next_action`. Reference the matching stage in [RUNBOOK.md](RUNBOOK.md).
 
 ## Rules of Engagement
 - **MUST**:
@@ -26,7 +26,7 @@ Execute `make status --json`. Act on `next_action`. Reference the matching stage
   8. Enable Google internal allowlists, `GOOGLE_INTERNAL` fields, or `custom_mcp` workarounds against `*mcp.googleapis.com`.
 
 ## Cross-Harness Combo-Box Protocol (Stage 0)
-When entering Stage 0 (`make status --json` reports `phase: 0`):
+When entering Stage 0 (`make status ARGS="--json"` reports `phase: 0`):
 1. Parse the `interactive_questions` array (`planned_connectors` multi-select, `geap_governance_mode` `"none"` vs `"foundation"`, and `enable_workspace_actions` `"false"` vs `"true"`) and Help Center URLs.
 2. Query the human operator using your harness native combo-box tool (`ask_question`, `AskUserQuestion`) to select connectors, GEAP Agent Governance Foundation, and whether to enable Google Workspace Actions.
 3. Apply user selections non-interactively: `python3 scripts/configure.py --apply-json '<json>'` (or `--governance-mode <none|foundation> --workspace-actions <true|false>`).
@@ -43,7 +43,7 @@ When entering Stage 0 (`make status --json` reports `phase: 0`):
 | **Stage 2** | HubSpot CRM authorization / token missing | `hubspot_auth_type = "OAUTH"` or valid HubSpot service key (`TF_VAR_hubspot_auth`) configured | `hubspot` |
 | **Stage 4** | Missing billing subscription IDs | Subscription IDs set in tfvars | `subscription` |
 
-## Phase Detection (`make status --json`)
+## Phase Detection (`make status ARGS="--json"`)
 | Phase | Name | Owner | Condition | Next Action |
 | :---: | :--- | :---: | :--- | :--- |
 | 0 | `preflight_inputs` | Human | Missing tfvars/credentials/state mismatch | `make configure` or `make check-inputs` |

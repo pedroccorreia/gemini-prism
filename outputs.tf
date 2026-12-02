@@ -318,19 +318,15 @@ output "geap_governance_checklist" {
 }
 
 output "workspace_actions_checklist" {
-  description = "Google Workspace Actions (3LO OAuth + BAP) configuration checklist per environment"
+  description = "Google Workspace Actions (Google-managed OAuth + BAP) configuration checklist per environment"
   value = {
     for k, v in local.environments : k => {
-      project_id                   = google_project.projects[k].project_id
-      project_number               = google_project.projects[k].number
-      enable_workspace_actions     = var.enable_workspace_actions
-      oauth_credentials_configured = (local.effective_workspace_client_id != "" && local.has_workspace_client_secret)
-      client_id_hint               = local.effective_workspace_client_id != "" ? "${substr(local.effective_workspace_client_id, 0, 12)}..." : "NOT_CONFIGURED"
-      authorized_redirect_uris = [
-        "https://vertexaisearch.cloud.google.com/console/oauth/default_oauth.html",
-        "https://vertexaisearch.cloud.google.com/oauth-redirect"
-      ]
-      credentials_console_url = "https://console.cloud.google.com/apis/credentials?project=${google_project.projects[k].project_id}"
+      project_id                = google_project.projects[k].project_id
+      project_number            = google_project.projects[k].number
+      enable_workspace_actions  = var.enable_workspace_actions
+      auth_mode                 = "GOOGLE_MANAGED_OAUTH"
+      oauth_allowlist_client_id = "502998392228-hpelhql0ouj9ckiu3l39lllsir24b02s.apps.googleusercontent.com"
+      admin_api_controls_url    = "https://admin.google.com/ac/owl/list?tab=configuredApps"
       workspace_actions = {
         for conn in tolist(var.workspace_connectors) : conn => {
           enable_actions  = (var.enable_workspace_actions || try(coalesce(var.workspace_actions_config[conn].enable_actions, false), false))
@@ -343,7 +339,7 @@ output "workspace_actions_checklist" {
           ) : []
         }
       }
-      action_instructions = "Create a Web Application OAuth 2.0 Client in https://console.cloud.google.com/apis/credentials?project=${google_project.projects[k].project_id} with Authorized Redirect URIs https://vertexaisearch.cloud.google.com/console/oauth/default_oauth.html and https://vertexaisearch.cloud.google.com/oauth-redirect, and set OAuth Consent Screen to Internal. Then export TF_VAR_workspace_oauth='{\"client_id\":\"...\",\"client_secret\":\"...\"}' and run 'make plan-connectors && make apply-connectors'."
+      action_instructions = "Workspace Actions use Google-managed OAuth (0 client credentials required). If your Workspace org restricts OAuth apps, allowlist client ID 502998392228-hpelhql0ouj9ckiu3l39lllsir24b02s.apps.googleusercontent.com as Trusted in Google Workspace Admin Console (https://admin.google.com/ac/owl/list?tab=configuredApps) under Security > Access and data control > API controls > Manage app access."
     }
   }
 }

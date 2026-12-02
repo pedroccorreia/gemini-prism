@@ -108,7 +108,7 @@ variable "workspace_connectors" {
 
 variable "enable_workspace_actions" {
   type        = bool
-  description = "Whether to enable Google Workspace Actions (FEDERATED + ACTIONS mode) across Google Workspace connectors. Requires 3LO Web OAuth credentials passed via TF_VAR_workspace_oauth (or TF_VAR_workspace_auth) and provisions tenant BAP connections with the BAP action catalog."
+  description = "Whether to enable Google Workspace Actions (FEDERATED + ACTIONS mode) across Google Workspace connectors. Uses Google-managed OAuth by default (no client credentials required) and provisions tenant BAP connections with the BAP action catalog."
   default     = false
 }
 
@@ -117,7 +117,7 @@ variable "workspace_oauth" {
     client_id     = optional(string, "")
     client_secret = optional(string, "")
   })
-  description = "Sensitive OAuth 2.0 Web Application client credentials for Workspace Actions (pass via TF_VAR_workspace_oauth environment variable)"
+  description = "DEPRECATED / optional: Workspace Actions now use Google-managed OAuth by default (no client credentials required). Retained for backwards compatibility with existing tfvars."
   default     = {}
   sensitive   = true
 }
@@ -127,7 +127,7 @@ variable "workspace_auth" {
     client_id     = optional(string, "")
     client_secret = optional(string, "")
   })
-  description = "Alias for workspace_oauth (pass via TF_VAR_workspace_auth environment variable)"
+  description = "DEPRECATED / optional alias for workspace_oauth: Workspace Actions now use Google-managed OAuth by default. Retained for backwards compatibility with existing tfvars."
   default     = {}
   sensitive   = true
 }
@@ -139,7 +139,7 @@ variable "workspace_actions_config" {
     enabled_actions = optional(list(string), [])
     action_params   = optional(map(string), {})
   }))
-  description = "Per-connector configuration for Google Workspace connectors (google_mail, google_calendar, google_drive, google_chat). Allows overriding collection_id, enabled actions (BAP catalog), and action credentials."
+  description = "Per-connector configuration for Google Workspace connectors (google_mail, google_calendar, google_drive, google_chat). Allows overriding collection_id, enabled actions (BAP catalog), and optional action_params."
   default     = {}
 
   validation {

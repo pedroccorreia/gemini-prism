@@ -293,7 +293,7 @@ A code revert alone does **not** move state back from GCS, and the local `.pre-g
 
 | Connector | Mode | Official Help Center & Guides | Admin Consoles | Required IAM Roles & Credentials |
 | :--- | :--- | :--- | :--- | :--- |
-| **Google Workspace** (Gmail, Calendar, Drive, Chat) | `FEDERATED` + `ACTIONS` | [Workspace Connectors Guide](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/introduction-to-connectors-and-data-stores)<br/>[Gmail Guide](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/gmail)<br/>[Drive Guide](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/drive) | [Workspace DWD Console](https://admin.google.com/ac/owl/domainwidedelegation)<br/>[Core Services](https://admin.google.com/ac/owl) | Google Workspace Super Admin<br/>21-digit numeric Client ID (`uniqueId`) + 3LO Web OAuth (`TF_VAR_workspace_oauth`) |
+| **Google Workspace** (Gmail, Calendar, Drive, Chat) | `FEDERATED` + `ACTIONS` | [Workspace Connectors Guide](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/introduction-to-connectors-and-data-stores)<br/>[Gmail Guide](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/gmail)<br/>[Drive Guide](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/drive) | [Workspace DWD Console](https://admin.google.com/ac/owl/domainwidedelegation)<br/>[Core Services](https://admin.google.com/ac/owl) | Google Workspace Super Admin<br/>21-digit numeric Client ID (`uniqueId`); Actions use Google-managed OAuth (0 secrets) |
 | **Atlassian Jira Cloud** | `FEDERATED` | [Jira Cloud Connector Guide](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/jira-cloud) | [Atlassian Developer Console](https://developer.atlassian.com/console/myapps/)<br/>[Atlassian Admin Console](https://admin.atlassian.com) | Atlassian Org Admin / Site Admin<br/>OAuth 2.0 (3LO) App / Token (`TF_VAR_jira_auth`) |
 | **Atlassian Confluence** | `FEDERATED` | [Confluence Cloud Connector Guide](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/confluence-cloud) | [Atlassian Developer Console](https://developer.atlassian.com/console/myapps/) | Atlassian Org Admin / Site Admin<br/>OAuth 2.0 (3LO) or Shared Jira credentials |
 | **Slack Enterprise** | `FEDERATED` + `ACTIONS` | [Slack Connector Guide](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/slack) | [Slack API Apps Console](https://api.slack.com/apps)<br/>[Slack Workspace Admin](https://app.slack.com/manage) | Slack Workspace Owner / Org Admin<br/>Google-Managed OAuth (0 secrets) or BYO OAuth App (`TF_VAR_slack_auth`) |
@@ -344,7 +344,7 @@ A code revert alone does **not** move state back from GCS, and the local `.pre-g
 - Slack connector fails with `INITIALIZING` state update error or `400`: Wait for initial BAP connection provisioning to reach `ACTIVE`, and ensure `entities` uses `["conversation", "message", "file"]`.
 - If permission failure persists after 15 minutes: Escalate with the **dwd**, **jira**, **confluence**, **slack**, or **hubspot** template to re-verify Client ID and scope entries.
 - `google_discovery_engine_assistant.default` fails with `400` / `409` (`Only one assistant per engine is allowed` / `Already Exists`): Provisioning a search engine with `SEARCH_ADD_ON_LLM` automatically creates `default_assistant` on the backend. Re-run `make plan-connectors && make apply-connectors` — `make plan-connectors` automatically runs `scripts/adopt_assistant.py` before `terraform plan` to detect and import any backend-created `default_assistant` into state (using each environment's configured `location`) so the retry updates it cleanly with no manual `terraform import`.
-- **Workspace Actions report `ActionState: CREATING` or `ActionConfigured: False`**: Ensure `TF_VAR_workspace_oauth` (`client_id` and `client_secret`) is set in `.env.workspace` and run `python3 scripts/configure.py --sync-workspace-actions` (chained automatically in `make apply-connectors`).
+- **Workspace Actions report `ActionState: CREATING` or `ActionConfigured: False`**: Run `python3 scripts/configure.py --sync-workspace-actions` (chained automatically in `make apply-connectors`). Workspace Actions use Google-managed OAuth (no `TF_VAR_workspace_oauth` needed); if your Workspace org restricts OAuth apps, allowlist client ID `502998392228-hpelhql0ouj9ckiu3l39lllsir24b02s.apps.googleusercontent.com` as **Trusted** in Workspace Admin Console (**Security > Access and data control > API controls > Manage app access**).
 - **`make apply-connectors` fails during `--sync-workspace-actions` after Terraform apply succeeds**: `make apply-connectors` chains `terraform apply` and `python3 scripts/configure.py --sync-workspace-actions`, so any failed action-config PATCH or missing GCP access token causes `make apply-connectors` to exit non-zero even after Terraform resources are applied. This step is safely resumable: resolve the auth or API error and re-run `python3 scripts/configure.py --sync-workspace-actions` (or re-run `make apply-connectors`).
 - **Web Grounding missing in Web App / Canvas reports *"Google Search isn't available in this app"***: Ensure `google_discovery_engine_search_engine.engines` (`APP_TYPE_INTRANET`) configures `search_tier = "SEARCH_TIER_ENTERPRISE"` and `required_subscription_tier = "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT"` so `WidgetConfig.assistantSettings` is populated, and keep `assistant_web_grounding_type = "WEB_GROUNDING_TYPE_GOOGLE_SEARCH"` (note: `"WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH"` provides text-only grounding for strict ZDR/VPC-SC compliance and does not supply web images in Canvas slides).
 
@@ -444,25 +444,18 @@ A code revert alone does **not** move state back from GCS, and the local `.pre-g
 
 ---
 
-## Enabling Google Workspace Actions (BAP + 3LO Web OAuth)
+## Enabling Google Workspace Actions (BAP + Google-Managed OAuth)
 
-Prism supports Google Workspace Actions across all 4 connectors (`google_calendar`, `google_mail`, `google_drive`, `google_chat`) using Discovery Engine BAP Integration Connectors and 3-Legged OAuth (3LO):
+Prism supports Google Workspace Actions across all 4 connectors (`google_calendar`, `google_mail`, `google_drive`, `google_chat`) using Discovery Engine BAP Integration Connectors with **Google-managed OAuth** (0 customer secrets — no `TF_VAR_workspace_oauth` or custom GCP Web OAuth client required). Default actions cover Calendar (create/update/delete events), Gmail (send/reply/draft/label), Drive (create folder, copy/upload/share), and Chat (send/reply/add member — no `create_space`):
 
-1. **Create Web Application OAuth 2.0 Client:**
-   - In Google Cloud Console → **APIs & Services > Credentials** (or run `make workspace-actions-checklist`), click **Create Credentials > OAuth client ID**.
-   - Select **Web application** and add Authorized Redirect URIs:
-     - `https://vertexaisearch.cloud.google.com/console/oauth/default_oauth.html`
-     - `https://vertexaisearch.cloud.google.com/oauth-redirect`
-   - In **OAuth consent screen**, set User Type to **Internal** for the customer organization.
-2. **Export Sensitive OAuth Credentials:**
-   ```bash
-   export TF_VAR_workspace_oauth='{"client_id":"<CLIENT_ID>","client_secret":"<CLIENT_SECRET>"}'
-   ```
-3. **Enable Workspace Actions in `terraform.tfvars`:**
+1. **(Optional) Allowlist Google-Managed OAuth App in Workspace Admin Console:**
+   - Only required if your Workspace org restricts third-party or OAuth apps. Run `make workspace-actions-checklist` or open [Workspace Admin Console > API controls > Manage app access](https://admin.google.com/ac/owl/list?tab=configuredApps) (**Security > Access and data control > API controls > Manage app access**).
+   - Add and mark client ID `502998392228-hpelhql0ouj9ckiu3l39lllsir24b02s.apps.googleusercontent.com` as **Trusted**.
+2. **Enable Workspace Actions in `terraform.tfvars`:**
    ```hcl
    enable_workspace_actions = true
    ```
    *(When transitioning an existing `FEDERATED`-only connector, collection IDs automatically default to `*-actions-collection` to cleanly provision fresh collections.)*
-4. **Deploy & Verify:**
-   - Run `make plan-connectors && make apply-connectors`.
+3. **Deploy & Verify:**
+   - Run `make plan-connectors && make apply-connectors` (which chains `python3 scripts/configure.py --sync-workspace-actions` to persist `actionConfig.isActionConfigured = true`).
    - Run `make verify` to confirm all Workspace connectors report `Action state: ACTIVE`, `ActionConfigured: True`, and `Modes: FEDERATED,ACTIONS`.

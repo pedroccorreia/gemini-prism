@@ -13,7 +13,7 @@ Execute `make status ARGS="--json"` (add `CUSTOMER=<id>` for isolated `deploymen
   4. Run `make plan-connectors && make apply-connectors` after changing `seat_allocations` in `terraform.tfvars` (to refresh `config/license_allocations.json`), then run `make licenses-dryrun` before `make licenses`.
   5. Stop at human gates (`status.py` exit code 2) and post the designated hand-off template.
   6. Provision all data connectors (Workspace and third-party) in `FEDERATED` mode (`connector_modes = ["FEDERATED"]`, or `["FEDERATED", "ACTIONS"]` when MCP/BAP actions are enabled).
-  7. When `enable_workspace_actions = true`, configure 3LO Web Application OAuth credentials via `TF_VAR_workspace_oauth` (`client_id` and `client_secret`) with redirect URIs `https://vertexaisearch.cloud.google.com/console/oauth/default_oauth.html` and `https://vertexaisearch.cloud.google.com/oauth-redirect`, enable BAP write actions (`create_calendar_event`, `update_calendar_event`, etc.), rotate `collection_id` to distinct collection IDs (`*-actions-collection`) with `create_before_destroy = true`, and run `python3 scripts/configure.py --sync-workspace-actions` (chained in `make apply-connectors`) to persist `actionConfig.isActionConfigured = true`.
+  7. When `enable_workspace_actions = true`, Workspace Actions use Google-managed OAuth (no `TF_VAR_workspace_oauth` needed; optional Workspace Admin allowlist client ID `502998392228-hpelhql0ouj9ckiu3l39lllsir24b02s.apps.googleusercontent.com` under `Security > Access and data control > API controls > Manage app access`), enable BAP write actions (`create_calendar_event`, `update_calendar_event`, etc.), rotate `collection_id` to distinct collection IDs (`*-actions-collection`) with `create_before_destroy = true`, and run `python3 scripts/configure.py --sync-workspace-actions` (chained in `make apply-connectors`) to persist `actionConfig.isActionConfigured = true`.
   8. Preserve supplemental non-Terraform data stores attached to the unified Search Engine via `extra_data_store_ids` in `terraform.tfvars` so `make apply-connectors` never detaches customer BigQuery/GCS or demo stores.
 - **MUST NOT**:
   1. Run `terraform destroy` or apply any plan with deletions/replacements.
@@ -69,9 +69,8 @@ In https://admin.google.com, allow GCP projects under Security > Access and data
 ```
 ### `workspace_actions`
 ```text
-ACTION REQUIRED: Configure Google Workspace OAuth 2.0 Web Application client for Actions.
-Run `make workspace-actions-checklist` to view the authorized redirect URIs.
-Create an OAuth client ID (Web application) in https://console.cloud.google.com/apis/credentials and export TF_VAR_workspace_oauth='{"client_id":"...","client_secret":"..."}'.
+OPTIONAL (Workspace Super Admin): Workspace Actions use Google-managed OAuth (0 secrets; no TF_VAR_workspace_oauth needed).
+If your org restricts OAuth apps, run `make workspace-actions-checklist` and allowlist client ID 502998392228-hpelhql0ouj9ckiu3l39lllsir24b02s.apps.googleusercontent.com as Trusted in https://admin.google.com/ac/owl/list?tab=configuredApps (Security > Access and data control > API controls > Manage app access).
 ```
 ### `jira`
 ```text
@@ -125,7 +124,7 @@ Run `gcloud auth application-default login` and `gcloud auth login` with a custo
 | `DWD: Invalid scope customschema` | Wrong Admin SDK schema scope name | Use `https://www.googleapis.com/auth/admin.directory.userschema.readonly` |
 | `google_cloud_identity_group: 403` | Missing Groups Admin permission | Post `permissions` template (requires Workspace Groups Admin) |
 | `connectors: PERMISSION_DENIED` | DWD token propagation latency | Wait 5 minutes and retry `make apply-connectors` |
-| `Workspace Actions: ActionState CREATING / ActionConfigured False` | Missing 3LO OAuth credentials (`TF_VAR_workspace_oauth`) or Terraform omitted `OUTPUT_ONLY` field `actionConfig.isActionConfigured` | Configure `TF_VAR_workspace_oauth` (`client_id` + `client_secret`) in `.env.workspace` and run `python3 scripts/configure.py --sync-workspace-actions` (chained in `make apply-connectors`) |
+| `Workspace Actions: ActionState CREATING / ActionConfigured False` | Terraform omitted `OUTPUT_ONLY` field `actionConfig.isActionConfigured` or Google-managed OAuth app blocked by org | Run `python3 scripts/configure.py --sync-workspace-actions` (chained in `make apply-connectors`); if org restricts OAuth apps, allowlist `502998392228-hpelhql0ouj9ckiu3l39lllsir24b02s.apps.googleusercontent.com` in Workspace Admin API controls |
 | `jira: 401/403/UNAUTHORIZED` | Invalid Jira credentials or scopes | Post `jira` template; verify `TF_VAR_jira_auth` |
 | `confluence: 401/403/UNAUTHORIZED` | Invalid Confluence credentials or scopes | Post `confluence` template; verify `TF_VAR_confluence_auth` / `TF_VAR_jira_auth` |
 | `slack: 401/403/invalid_auth` | Invalid Slack OAuth credentials or scopes | Post `slack` template; verify `slack_config` & `TF_VAR_slack_auth` |

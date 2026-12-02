@@ -447,26 +447,7 @@ def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check
                 "exit_code": 2
             }
 
-    # Workspace actions credentials check if actions enabled
-    enable_workspace_actions = bool(tfvars.get("enable_workspace_actions", False))
-    ws_actions_cfg = tfvars.get("workspace_actions_config") or {}
-    any_ws_actions = enable_workspace_actions or (any(
-        isinstance(cfg, dict) and bool(cfg.get("enable_actions", False))
-        for cfg in ws_actions_cfg.values()
-    ) if isinstance(ws_actions_cfg, dict) else False)
-
-    if enable_connectors and any_ws_actions:
-        has_ws_oauth = credentials.has_connector_credentials(workdir, "workspace", tfvars=tfvars)
-        if not has_ws_oauth:
-            return {
-                "phase": 2,
-                "phase_name": "workspace_actions_authorization",
-                "owner": "human",
-                "blockers": ["Workspace Actions enabled but TF_VAR_workspace_oauth (Web OAuth 2.0 client_id & client_secret) is missing"],
-                "next_action": "make workspace-actions-checklist",
-                "handoff_template": "workspace_actions",
-                "exit_code": 2
-            }
+    # Workspace Actions use Google-managed OAuth (0 customer secrets required).
 
     # Jira connector onboarding validation if enabled
     if enable_jira_connector:
@@ -1229,11 +1210,17 @@ def print_workspace_actions_checklist(workdir=None, customer=None, repo_root=Non
         data = {
             env: {
                 "project_id": f"{prefix}{cust_id}-{env}",
-                "authorized_redirect_uris": [
-                    "https://vertexaisearch.cloud.google.com/console/oauth/default_oauth.html",
-                    "https://vertexaisearch.cloud.google.com/oauth-redirect"
-                ],
-                "action_instructions": "Create a Web Application OAuth 2.0 Client in https://console.cloud.google.com/apis/credentials with authorized redirect URIs https://vertexaisearch.cloud.google.com/console/oauth/default_oauth.html and https://vertexaisearch.cloud.google.com/oauth-redirect, and export TF_VAR_workspace_oauth='{\"client_id\":\"...\",\"client_secret\":\"...\"}'."
+                "auth_mode": "GOOGLE_MANAGED_OAUTH",
+                "oauth_allowlist_client_id": "502998392228-hpelhql0ouj9ckiu3l39lllsir24b02s.apps.googleusercontent.com",
+                "admin_api_controls_url": "https://admin.google.com/ac/owl/list?tab=configuredApps",
+                "action_instructions": (
+                    "Workspace Actions use Google-managed OAuth (0 secrets required). "
+                    "If your Workspace org restricts OAuth apps, optionally allowlist client ID "
+                    "502998392228-hpelhql0ouj9ckiu3l39lllsir24b02s.apps.googleusercontent.com "
+                    "as Trusted in Google Workspace Admin Console "
+                    "(https://admin.google.com/ac/owl/list?tab=configuredApps) under "
+                    "Security > Access and data control > API controls > Manage app access."
+                ),
             }
             for env in envs
         }
@@ -1244,7 +1231,7 @@ def main():
     parser = argparse.ArgumentParser(description="Check deployment status and determine next automated/human step.")
     parser.add_argument("--json", action="store_true", help="Output status in JSON format for agent consumption.")
     parser.add_argument("--dwd-checklist", action="store_true", help="Print DWD checklist enriched with 21-digit numeric Client ID.")
-    parser.add_argument("--workspace-actions-checklist", action="store_true", help="Print Google Workspace Actions (3LO OAuth + BAP) checklist.")
+    parser.add_argument("--workspace-actions-checklist", action="store_true", help="Print Google Workspace Actions (Google-managed OAuth + BAP) checklist.")
     parser.add_argument("--jira-checklist", action="store_true", help="Print Jira checklist enriched with discovered Atlassian cloudId.")
     parser.add_argument("--confluence-checklist", action="store_true", help="Print Confluence checklist enriched with discovered Atlassian cloudId.")
     parser.add_argument("--slack-checklist", action="store_true", help="Print Slack Enterprise onboarding checklist.")

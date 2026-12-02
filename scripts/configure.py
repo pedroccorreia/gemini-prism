@@ -180,8 +180,8 @@ WORKSPACE_ACTIONS_OPTIONS = [
     },
     {
         "value": "true",
-        "label": "(Recommended) Enable Workspace Actions (BAP Write Actions + 3LO Web OAuth)",
-        "description": "Enables create/update events in Calendar, send/reply/label in Gmail, folder/copy/upload in Drive, and space/reply in Chat via 3LO Web OAuth (TF_VAR_workspace_oauth)",
+        "label": "(Recommended) Enable Workspace Actions (BAP Write Actions + Google-Managed OAuth)",
+        "description": "Enables create/update events in Calendar, send/reply/label in Gmail, folder/copy/upload in Drive, and send/reply/add member in Chat via Google-managed OAuth (0 secrets)",
         "docs_url": "https://docs.cloud.google.com/gemini/enterprise/docs/connectors/calendar",
         "help_url": "https://docs.cloud.google.com/gemini/enterprise/docs/connectors/calendar",
         "doc_url": "https://docs.cloud.google.com/gemini/enterprise/docs/connectors/calendar",
@@ -632,25 +632,9 @@ def audit_inputs(tfvars=None, planned_connectors=None, workdir="."):
         else:
             configured_variables["workspace_admin_email"] = str(admin_email).strip()
 
-    # 6. Workspace Actions OAuth variables if workspace actions enabled
+    # 6. Workspace Actions OAuth (Google-managed OAuth by default; zero customer secrets required)
     if is_workspace_actions_enabled(tfvars):
-        has_ws_oauth = credentials.has_connector_credentials(workdir, "workspace", tfvars=tfvars)
-        meta_ws_oauth = VARIABLE_METADATA["workspace_oauth"]
-        if not has_ws_oauth:
-            missing_variables.append({
-                "name": "workspace_oauth",
-                "description": meta_ws_oauth["description"],
-                "connector": meta_ws_oauth["connector"],
-                "where_to_get": meta_ws_oauth["where_to_get"],
-                "admin_url": meta_ws_oauth["admin_url"],
-                "lookup_command": meta_ws_oauth["lookup_command"],
-                "required_roles": meta_ws_oauth["required_roles"],
-                "required_iam_roles": meta_ws_oauth["required_roles"],
-                "help_center_url": meta_ws_oauth["help_center_url"],
-                "help_url": meta_ws_oauth["help_center_url"],
-            })
-        else:
-            configured_variables["workspace_oauth"] = "********"
+        configured_variables["workspace_oauth"] = "Google-Managed OAuth (0 secrets)"
 
     # Add other configured variables from tfvars
     missing_names = {m["name"] for m in missing_variables}
@@ -1310,12 +1294,7 @@ def sync_workspace_actions(workdir=".", state_path=None, tfvars_path=None):
     if not ws_enabled and not hs_enabled:
         return 0, 0
 
-    client_id, client_secret = resolve_workspace_oauth(tfvars, workdir=workdir) if ws_enabled else ("", "")
-    if ws_enabled and not client_id:
-        print("[WARN] Workspace Actions enabled, but OAuth client_id not found; skipping Workspace actionConfig sync.", file=sys.stderr)
-        if not hs_enabled:
-            return 0, 0
-
+    ws_actions_cfg = tfvars.get("workspace_actions_config") if isinstance(tfvars.get("workspace_actions_config"), dict) else {}
     hs_action_params = resolve_hubspot_auth(tfvars, workdir=workdir) if hs_enabled else {}
 
     if not os.path.exists(actual_state):
@@ -1343,11 +1322,18 @@ def sync_workspace_actions(workdir=".", state_path=None, tfvars_path=None):
                 continue
 
             if data_source in ws_sources:
-                if not (ws_enabled and client_id):
+                if not ws_enabled:
                     continue
-                action_params = {"auth_type": "OAUTH", "client_id": client_id}
-                if client_secret:
-                    action_params["client_secret"] = client_secret
+                conn_cfg = ws_actions_cfg.get(data_source) if isinstance(ws_actions_cfg.get(data_source), dict) else {}
+                raw_action_params = conn_cfg.get("action_params")
+                if isinstance(raw_action_params, dict):
+                    action_params = {
+                        str(k).strip(): str(v).strip()
+                        for k, v in raw_action_params.items()
+                        if str(k).strip() and v is not None and str(v).strip()
+                    }
+                else:
+                    action_params = {}
             elif data_source == "hubspot":
                 if not hs_enabled:
                     continue

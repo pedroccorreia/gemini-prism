@@ -807,12 +807,57 @@ def print_human_table(status_data, workdir="."):
     print("================================================================================\n")
 
 
-def print_dwd_checklist():
+def _terraform_output_json(output_name, workdir=None, customer=None, repo_root=None, suppress_stderr=True):
+    """Run `terraform output -json <output_name>` with customer-isolated `-state=` when applicable."""
+    active_customer = customer or os.environ.get("PRISM_CUSTOMER", "").strip() or None
+
+    if repo_root is not None:
+        base_root = os.path.abspath(repo_root)
+    elif workdir is not None:
+        abs_wd = os.path.abspath(workdir)
+        if (
+            active_customer
+            and os.path.basename(abs_wd) == active_customer
+            and os.path.basename(os.path.dirname(abs_wd)) == "deployments"
+        ):
+            base_root = os.path.dirname(os.path.dirname(abs_wd))
+        else:
+            base_root = abs_wd
+    else:
+        base_root = os.getcwd()
+
+    if workdir is not None:
+        abs_wd = os.path.abspath(workdir)
+        if active_customer and abs_wd == base_root:
+            effective_dir = _prism_config.resolve_deployment_dir(base_root, active_customer)
+        else:
+            effective_dir = abs_wd
+    else:
+        effective_dir = _prism_config.resolve_deployment_dir(base_root, active_customer)
+
+    cmd = ["terraform", "output"]
+    if active_customer and not os.path.exists(os.path.join(base_root, "backend.tf")):
+        cmd.append(f"-state={os.path.join(effective_dir, 'terraform.tfstate')}")
+    cmd.extend(["-json", output_name])
+
+    kwargs = {"text": True, "cwd": base_root}
+    if suppress_stderr:
+        kwargs["stderr"] = subprocess.DEVNULL
+    raw = subprocess.check_output(cmd, **kwargs)
+    return json.loads(raw)
+
+
+def print_dwd_checklist(workdir=None, customer=None, repo_root=None):
     """Fetch terraform dwd_checklist output and enrich with the 21-digit numeric OAuth2 Client ID (uniqueId)."""
     import urllib.request
-    raw = subprocess.check_output(["terraform", "output", "-json", "dwd_checklist"], text=True)
-    data = json.loads(raw)
-    tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
+    data = _terraform_output_json(
+        "dwd_checklist",
+        workdir=workdir,
+        customer=customer,
+        repo_root=repo_root,
+        suppress_stderr=False,
+    )
+    tfvars = _prism_config.read_config(workdir=workdir or os.getcwd()) or {}
     quota_proj = tfvars.get("billing_project")
 
     tok = ""
@@ -864,15 +909,14 @@ def print_dwd_checklist():
     print(json.dumps(data, indent=2))
 
 
-def print_jira_checklist():
+def print_jira_checklist(workdir=None, customer=None, repo_root=None):
     """Fetch terraform jira_checklist output, resolve Atlassian cloudId from tenant_info if accessible, and output JSON."""
     import urllib.request
     try:
-        raw = subprocess.check_output(["terraform", "output", "-json", "jira_checklist"], text=True, stderr=subprocess.DEVNULL)
-        data = json.loads(raw)
+        data = _terraform_output_json("jira_checklist", workdir=workdir, customer=customer, repo_root=repo_root)
     except Exception:
         # Fallback to reading terraform.tfvars directly
-        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
+        tfvars = _prism_config.read_config(workdir=workdir or os.getcwd()) or {}
         jira_cfg = tfvars.get("jira_config", {})
         envs = tfvars.get("environments", ["non-prod", "prod"])
         uri = jira_cfg.get("instance_uri", "")
@@ -911,15 +955,14 @@ def print_jira_checklist():
     print(json.dumps(data, indent=2))
 
 
-def print_confluence_checklist():
+def print_confluence_checklist(workdir=None, customer=None, repo_root=None):
     """Fetch terraform confluence_checklist output, resolve Atlassian cloudId from tenant_info if accessible, and output JSON."""
     import urllib.request
     try:
-        raw = subprocess.check_output(["terraform", "output", "-json", "confluence_checklist"], text=True, stderr=subprocess.DEVNULL)
-        data = json.loads(raw)
+        data = _terraform_output_json("confluence_checklist", workdir=workdir, customer=customer, repo_root=repo_root)
     except Exception:
         # Fallback to reading terraform.tfvars directly
-        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
+        tfvars = _prism_config.read_config(workdir=workdir or os.getcwd()) or {}
         confluence_cfg = tfvars.get("confluence_config", {})
         jira_cfg = tfvars.get("jira_config", {})
         envs = tfvars.get("environments", ["non-prod", "prod"])
@@ -959,14 +1002,13 @@ def print_confluence_checklist():
     print(json.dumps(data, indent=2))
 
 
-def print_slack_checklist():
+def print_slack_checklist(workdir=None, customer=None, repo_root=None):
     """Fetch terraform slack_checklist output (or fallback to terraform.tfvars) and output JSON."""
     try:
-        raw = subprocess.check_output(["terraform", "output", "-json", "slack_checklist"], text=True, stderr=subprocess.DEVNULL)
-        data = json.loads(raw)
+        data = _terraform_output_json("slack_checklist", workdir=workdir, customer=customer, repo_root=repo_root)
     except Exception:
         # Fallback to reading terraform.tfvars directly
-        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
+        tfvars = _prism_config.read_config(workdir=workdir or os.getcwd()) or {}
         slack_cfg = tfvars.get("slack_config", {})
         envs = tfvars.get("environments", ["non-prod", "prod"])
         uri = slack_cfg.get("instance_uri", "")
@@ -999,13 +1041,12 @@ def print_slack_checklist():
     print(json.dumps(data, indent=2))
 
 
-def print_people_directory_checklist():
+def print_people_directory_checklist(workdir=None, customer=None, repo_root=None):
     """Fetch terraform people_directory_checklist output and output JSON."""
     try:
-        raw = subprocess.check_output(["terraform", "output", "-json", "people_directory_checklist"], text=True, stderr=subprocess.DEVNULL)
-        data = json.loads(raw)
+        data = _terraform_output_json("people_directory_checklist", workdir=workdir, customer=customer, repo_root=repo_root)
     except Exception:
-        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
+        tfvars = _prism_config.read_config(workdir=workdir or os.getcwd()) or {}
         people_cfg = tfvars.get("people_directory_config", {})
         envs = tfvars.get("environments", ["non-prod", "prod"])
         data = {
@@ -1029,12 +1070,12 @@ def print_people_directory_checklist():
     print(json.dumps(data, indent=2))
 
 
-def print_hubspot_checklist():
+def print_hubspot_checklist(workdir=None, customer=None, repo_root=None):
     """Fetch terraform hubspot_checklist output (or fallback to terraform.tfvars) and output JSON."""
     default_hubspot_actions = [
         "manage_crm_objects",
     ]
-    tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
+    tfvars = _prism_config.read_config(workdir=workdir or os.getcwd()) or {}
     hubspot_cfg = tfvars.get("hubspot_config", {}) if isinstance(tfvars.get("hubspot_config"), dict) else {}
     enable_actions = bool(hubspot_cfg.get("enable_actions", False))
     base_modes = list(hubspot_cfg.get("connector_modes", ["FEDERATED"]))
@@ -1077,8 +1118,7 @@ def print_hubspot_checklist():
             "and supply your service key (pat-ap1-...) via TF_VAR_hubspot_auth='{\"oauth_access_token\":\"pat-ap1-...\"}' (or \"service_key\")."
         )
     try:
-        raw = subprocess.check_output(["terraform", "output", "-json", "hubspot_checklist"], text=True, stderr=subprocess.DEVNULL)
-        data = json.loads(raw)
+        data = _terraform_output_json("hubspot_checklist", workdir=workdir, customer=customer, repo_root=repo_root)
         if isinstance(data, dict) and hubspot_cfg:
             for _env, info in data.items():
                 if isinstance(info, dict):
@@ -1115,7 +1155,7 @@ def print_hubspot_checklist():
     print(json.dumps(data, indent=2))
 
 
-def print_geap_checklist():
+def print_geap_checklist(workdir=None, customer=None, repo_root=None):
     """Fetch terraform geap_governance_checklist output (or fallback to terraform.tfvars) and output JSON."""
     geap_apis = [
         "serviceusage.googleapis.com",
@@ -1144,10 +1184,9 @@ def print_geap_checklist():
         "roles/iam.accessPolicyViewer",
     ]
     try:
-        raw = subprocess.check_output(["terraform", "output", "-json", "geap_governance_checklist"], text=True, stderr=subprocess.DEVNULL)
-        data = json.loads(raw)
+        data = _terraform_output_json("geap_governance_checklist", workdir=workdir, customer=customer, repo_root=repo_root)
     except Exception:
-        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
+        tfvars = _prism_config.read_config(workdir=workdir or os.getcwd()) or {}
         envs = tfvars.get("environments", ["non-prod", "prod"])
         gov_mode = str(tfvars.get("geap_governance_mode", "none")).strip().lower() or "none"
         org_id = str(tfvars.get("org_id") or "").strip()
@@ -1178,13 +1217,12 @@ def print_geap_checklist():
     print(json.dumps(data, indent=2))
 
 
-def print_workspace_actions_checklist():
+def print_workspace_actions_checklist(workdir=None, customer=None, repo_root=None):
     """Fetch terraform workspace_actions_checklist output (or fallback to terraform.tfvars) and output JSON."""
     try:
-        raw = subprocess.check_output(["terraform", "output", "-json", "workspace_actions_checklist"], text=True, stderr=subprocess.DEVNULL)
-        data = json.loads(raw)
+        data = _terraform_output_json("workspace_actions_checklist", workdir=workdir, customer=customer, repo_root=repo_root)
     except Exception:
-        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
+        tfvars = _prism_config.read_config(workdir=workdir or os.getcwd()) or {}
         envs = tfvars.get("environments", ["non-prod", "prod"])
         cust_id = tfvars.get("customer_id", "customer")
         prefix = tfvars.get("project_id_prefix", "")
@@ -1214,6 +1252,7 @@ def main():
     parser.add_argument("--hubspot-checklist", action="store_true", help="Print HubSpot CRM connector onboarding checklist.")
     parser.add_argument("--geap-checklist", action="store_true", help="Print GEAP Agent Governance Foundation readiness & Day-2 handoff manifest.")
     parser.add_argument("--workdir", default=".", help="Root directory of the Terraform repository.")
+    parser.add_argument("--customer", default=None, help="Customer deployment ID (resolves paths under deployments/<customer>/).")
     parser.add_argument("--state-file", help="Path to terraform.tfstate override (for test fixtures).")
     parser.add_argument("--tfvars-file", help="Path to terraform.tfvars override (for test fixtures).")
     parser.add_argument("--skip-auth-check", action="store_true", help="Skip active cloud credential validation (for testing).")
@@ -1221,41 +1260,47 @@ def main():
 
     args = parser.parse_args()
 
+    abs_workdir = os.path.abspath(args.workdir)
+    try:
+        effective_workdir = _prism_config.resolve_deployment_dir(abs_workdir, args.customer)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
     if args.dwd_checklist:
-        print_dwd_checklist()
+        print_dwd_checklist(workdir=effective_workdir, customer=args.customer, repo_root=abs_workdir)
         sys.exit(0)
 
     if args.workspace_actions_checklist:
-        print_workspace_actions_checklist()
+        print_workspace_actions_checklist(workdir=effective_workdir, customer=args.customer, repo_root=abs_workdir)
         sys.exit(0)
 
     if args.jira_checklist:
-        print_jira_checklist()
+        print_jira_checklist(workdir=effective_workdir, customer=args.customer, repo_root=abs_workdir)
         sys.exit(0)
 
     if args.confluence_checklist:
-        print_confluence_checklist()
+        print_confluence_checklist(workdir=effective_workdir, customer=args.customer, repo_root=abs_workdir)
         sys.exit(0)
 
     if args.slack_checklist:
-        print_slack_checklist()
+        print_slack_checklist(workdir=effective_workdir, customer=args.customer, repo_root=abs_workdir)
         sys.exit(0)
 
     if args.people_directory_checklist:
-        print_people_directory_checklist()
+        print_people_directory_checklist(workdir=effective_workdir, customer=args.customer, repo_root=abs_workdir)
         sys.exit(0)
 
     if args.hubspot_checklist:
-        print_hubspot_checklist()
+        print_hubspot_checklist(workdir=effective_workdir, customer=args.customer, repo_root=abs_workdir)
         sys.exit(0)
 
     if args.geap_checklist:
-        print_geap_checklist()
+        print_geap_checklist(workdir=effective_workdir, customer=args.customer, repo_root=abs_workdir)
         sys.exit(0)
 
-    abs_workdir = os.path.abspath(args.workdir)
     status_data = determine_status(
-        workdir=abs_workdir,
+        workdir=effective_workdir,
         state_path=args.state_file,
         tfvars_path=args.tfvars_file,
         skip_auth_check=args.skip_auth_check,
@@ -1263,7 +1308,7 @@ def main():
     )
 
     if "geap_governance_mode" not in status_data:
-        tfvars_f = _prism_config.resolve_config_path(abs_workdir, args.tfvars_file)
+        tfvars_f = _prism_config.resolve_config_path(effective_workdir, args.tfvars_file)
         parsed_tfv = _prism_config.read_config(tfvars_f) or {}
         gm = str(parsed_tfv.get("geap_governance_mode", "none")).strip().lower()
         status_data["geap_governance_mode"] = gm if gm in ("none", "foundation") else "none"
@@ -1293,7 +1338,7 @@ def main():
                     pass
         print(json.dumps(output_payload, indent=2))
     else:
-        print_human_table(status_data, workdir=abs_workdir)
+        print_human_table(status_data, workdir=effective_workdir)
 
     sys.exit(status_data["exit_code"])
 

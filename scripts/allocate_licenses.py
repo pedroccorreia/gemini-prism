@@ -475,7 +475,8 @@ def main():
     parser.add_argument("--configure-auto-register", action="store_true", help="Configure projects to auto-provision licenses upon user login.")
     parser.add_argument("--retract", action="store_true", help="Retract distributed licenses back to the Billing Account pool.")
     parser.add_argument("--retract-count", type=int, default=None, help="Optional partial seat count to retract (sets fullRetract=false).")
-    parser.add_argument("--config-file", default="config/license_allocations.json", help="Path to JSON configuration file.")
+    parser.add_argument("--customer", default=None, help="Customer deployment ID (resolves paths under deployments/<customer>/).")
+    parser.add_argument("--config-file", default=None, help="Path to JSON configuration file.")
     parser.add_argument("--billing-account", help="Override Billing Account ID.")
     parser.add_argument("--license-config", help="Override Billing Account License Config ID.")
     parser.add_argument("--project", help="Override caller GCP Project ID for quota/billing.")
@@ -500,15 +501,23 @@ def main():
 
     args = parser.parse_args()
 
+    try:
+        deploy_paths = _prism_config.resolve_deployment_paths(".", args.customer)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    config_file = args.config_file if args.config_file is not None else deploy_paths["license_allocations_file"]
+
     # Load configuration (allow --discover with CLI overrides or partial config before Stage 3)
     config_data = {}
     try:
-        config_data = load_config(args.config_file)
+        config_data = load_config(config_file)
     except Exception as e:
-        if args.discover and (args.billing_account or os.path.exists(args.config_file)):
+        if args.discover and (args.billing_account or os.path.exists(config_file)):
             try:
-                with open(args.config_file, "r") as f:
-                    config_data = json.load(f) if os.path.exists(args.config_file) else {}
+                with open(config_file, "r") as f:
+                    config_data = json.load(f) if os.path.exists(config_file) else {}
             except Exception:
                 config_data = {}
         else:
@@ -640,7 +649,7 @@ def main():
                         sys.exit(1)
 
                 tfvars_explicit = getattr(args, "_tfvars_file_explicit", False)
-                target_tfvars = args.tfvars_file if tfvars_explicit else _prism_config.resolve_config_path(".")
+                target_tfvars = args.tfvars_file if tfvars_explicit else deploy_paths["config_file"]
                 if active_map and (os.path.exists(target_tfvars) or tfvars_explicit):
                     try:
                         write_license_config_names_tfvars(target_tfvars, active_map)

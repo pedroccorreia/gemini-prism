@@ -3,7 +3,7 @@
 Autonomous agent protocol for Prism: provisioning Gemini Enterprise across customer environments.
 
 ## Start Here
-Execute `make status ARGS="--json"`. Act on `next_action`. Reference the matching stage in [RUNBOOK.md](RUNBOOK.md).
+Execute `make status ARGS="--json"` (add `CUSTOMER=<id>` for isolated `deployments/<id>/` workspaces). Act on `next_action`. Reference the matching stage in [RUNBOOK.md](RUNBOOK.md).
 
 ## Rules of Engagement
 - **MUST**:
@@ -20,7 +20,7 @@ Execute `make status ARGS="--json"`. Act on `next_action`. Reference the matchin
   2. Modify `.tf` files to bypass guards or remove `deletion_policy = "PREVENT"`.
   3. Flip `enable_connectors = true` without explicit human confirmation.
   4. Use `--skip-preflight` or switch GCP identities/credentials.
-  5. Commit `terraform.tfvars`, `terraform.tfvars.json`, `terraform.tfstate`, or `config/license_allocations.json`.
+  5. Commit `terraform.tfvars`, `terraform.tfvars.json`, `terraform.tfstate`, `config/license_allocations.json`, `backend.hcl`, or any runtime file under `deployments/`.
   6. Provision `DATA_INGESTION` connectors or use `jira_server` / `confluence_server` / `BASIC_AUTH` against Atlassian Cloud (`*.atlassian.net`).
   7. Use `admin.directory.customschema.readonly` in DWD scopes; the valid Admin SDK scope for custom user schemas is `https://www.googleapis.com/auth/admin.directory.userschema.readonly`.
   8. Enable Google internal allowlists, `GOOGLE_INTERNAL` fields, or `custom_mcp` workarounds against `*mcp.googleapis.com`.
@@ -140,7 +140,7 @@ Run `gcloud auth application-default login` and `gcloud auth login` with a custo
 ## Repository Map
 - `assets/`: Vector SVGs (`prism-banner.svg`, `prism-logo.svg`, `prism-icon.svg`) and high-res brand artwork.
 - `Makefile`, `RUNBOOK.md`: Unified command surface (`make status`, `make plan-*`, `make apply-*`) and staged deployment runbook.
-- `main.tf`, `variables.tf`, `outputs.tf`: Core Terraform configuration.
+- `main.tf`, `variables.tf`, `outputs.tf`, `backend.tf.example`: Core Terraform configuration and opt-in GCS backend template.
 - `scripts/configure.py`: Interactive connector onboarding wizard and variable audit engine.
 - `scripts/status.py`, `scripts/plan_guard.py`: Live phase detection engine and `.tfplan` destructive change guard.
 - `scripts/allocate_licenses.py`, `scripts/verify.py`: Seat distribution tool and post-deployment validation script.

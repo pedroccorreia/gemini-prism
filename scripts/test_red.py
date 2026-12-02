@@ -23,6 +23,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -4009,6 +4010,432 @@ class TestRelease1Guardrails(unittest.TestCase):
         with open(ci_path, "r", encoding="utf-8") as f:
             content = f.read()
         self.assertIn("package_marketing_assets.py --check", content)
+
+
+class TestRelease2SecretHygiene(unittest.TestCase):
+    """Release 2 (v1.5.2) secret hygiene: safe 0600 credentials, no shell sourcing, token scoping, plan modes, TF sensitivity."""
+
+    CONNECTOR_TF_VARS = {
+        "workspace": "TF_VAR_workspace_oauth",
+        "jira": "TF_VAR_jira_auth",
+        "confluence": "TF_VAR_confluence_auth",
+        "slack": "TF_VAR_slack_auth",
+        "hubspot": "TF_VAR_hubspot_auth",
+    }
+
+    def _import_credentials(self):
+        import scripts.credentials as credentials_module
+        return credentials_module
+
+    def _prepare_make_workdir(self, tmpdir):
+        """Copy Makefile and scripts/ into an isolated temp working directory."""
+        workdir = os.path.join(tmpdir, "work")
+        os.makedirs(workdir, exist_ok=True)
+        shutil.copy2(os.path.join(REPO_ROOT, "Makefile"), os.path.join(workdir, "Makefile"))
+        shutil.copytree(os.path.join(REPO_ROOT, "scripts"), os.path.join(workdir, "scripts"))
+        return workdir
+
+    def _create_gcloud_stub(self, stub_dir, token="dummy-token"):
+        gcloud_stub = os.path.join(stub_dir, "gcloud")
+        with open(gcloud_stub, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "{token}"\n'
+                "exit 0\n"
+            )
+        os.chmod(gcloud_stub, 0o755)
+        return gcloud_stub
+
+    def _create_terraform_stub(self, stub_dir):
+        """Create a Python terraform stub that dumps env on plan, writes -out respecting umask, and serves clean show -json."""
+        tf_stub = os.path.join(stub_dir, "terraform")
+        with open(tf_stub, "w", encoding="utf-8") as f:
+            f.write(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "subcmd = args[0] if args else ''\n"
+                "if subcmd == 'plan':\n"
+                "    dump_path = os.environ.get('STUB_TF_ENV_DUMP')\n"
+                "    if dump_path:\n"
+                "        with open(dump_path, 'w', encoding='utf-8') as df:\n"
+                "            json.dump(dict(os.environ), df)\n"
+                "    out_path = ''\n"
+                "    i = 1\n"
+                "    while i < len(args):\n"
+                "        if args[i] == '-out' and i + 1 < len(args):\n"
+                "            out_path = args[i + 1]\n"
+                "            i += 2\n"
+                "        elif args[i].startswith('-out='):\n"
+                "            out_path = args[i][5:]\n"
+                "            i += 1\n"
+                "        else:\n"
+                "            i += 1\n"
+                "    if out_path:\n"
+                "        with open(out_path, 'w', encoding='utf-8') as pf:\n"
+                "            pf.write('FAKE_TFPLAN_BINARY\\n')\n"
+                "    sys.exit(0)\n"
+                "elif subcmd == 'show':\n"
+                "    print(json.dumps({'resource_changes': []}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n"
+            )
+        os.chmod(tf_stub, 0o755)
+        return tf_stub
+
+    def _clean_env_with_stubs(self, stub_dir):
+        env = os.environ.copy()
+        env.pop("GOOGLE_OAUTH_ACCESS_TOKEN", None)
+        for k in list(env.keys()):
+            if k.startswith("TF_VAR_"):
+                env.pop(k, None)
+        env["PATH"] = f"{stub_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        return env
+
+    def test_credentials_special_chars_roundtrip_and_legacy_compat(self):
+        """Special chars (', $, backtick, newline, shell injection) round-trip byte-identically for all 5 connectors without shell eval; legacy export format remains readable."""
+        creds = self._import_credentials()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pwn_marker_1 = os.path.join(tmpdir, "pwn_touch_1")
+            pwn_marker_2 = os.path.join(tmpdir, "pwn_touch_2")
+
+            expected_payloads = {}
+            for connector in self.CONNECTOR_TF_VARS:
+                payload = {
+                    "client_id": f"{connector}-id-$HOME",
+                    "client_secret": (
+                        f"s'ecret-$USER-`touch {pwn_marker_1}`\n"
+                        f"line2'; touch {pwn_marker_2} #"
+                    ),
+                }
+                expected_payloads[connector] = payload
+                creds.write_connector_credentials(tmpdir, connector, payload)
+
+                env_path = os.path.join(tmpdir, f".env.{connector}")
+                self.assertTrue(os.path.isfile(env_path), f"Expected {env_path} to be created")
+                with open(env_path, "r", encoding="utf-8") as f:
+                    raw = f.read()
+                self.assertFalse(raw.lstrip().startswith("export "), f"{env_path} must be pure JSON, not shell export")
+
+                read_back = creds.read_connector_credentials(tmpdir, connector)
+                self.assertEqual(read_back, payload, f"Round-trip mismatch for {connector}")
+
+            loaded_env = creds.load_tf_var_env(tmpdir, base_env={}, with_token=False)
+            for connector, tf_var in self.CONNECTOR_TF_VARS.items():
+                self.assertIn(tf_var, loaded_env, f"Missing {tf_var} in loaded env")
+                self.assertEqual(
+                    json.loads(loaded_env[tf_var]),
+                    expected_payloads[connector],
+                    f"Env value mismatch for {tf_var}",
+                )
+
+            self.assertFalse(os.path.exists(pwn_marker_1), "Backtick command injection executed!")
+            self.assertFalse(os.path.exists(pwn_marker_2), "Quote-break command injection executed!")
+
+            # Backward-compatible reading of legacy export TF_VAR_jira_auth='...' format
+            legacy_dir = os.path.join(tmpdir, "legacy")
+            os.makedirs(legacy_dir, exist_ok=True)
+            with open(os.path.join(legacy_dir, ".env.jira"), "w", encoding="utf-8") as f:
+                f.write("export TF_VAR_jira_auth='{\"client_id\":\"abc\"}'\n")
+
+            self.assertEqual(
+                creds.read_connector_credentials(legacy_dir, "jira"),
+                {"client_id": "abc"},
+                "Legacy export TF_VAR_jira_auth file must remain readable",
+            )
+            self.assertTrue(creds.has_connector_credentials(legacy_dir, "jira"))
+
+    def test_credential_files_mode_0600_under_umask_000(self):
+        """Credential files written by credentials.py and configure.py:update_tfvars must be mode 0600 even under umask 000."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            creds_dir = os.path.join(tmpdir, "creds_direct")
+            tfvars_dir = os.path.join(tmpdir, "via_configure")
+            os.makedirs(creds_dir, exist_ok=True)
+            os.makedirs(tfvars_dir, exist_ok=True)
+
+            child_script = (
+                "import os, sys\n"
+                f"sys.path.insert(0, {REPO_ROOT!r})\n"
+                "os.umask(0)\n"
+                "import scripts.credentials as creds\n"
+                "import scripts.configure as cfg\n"
+                f"creds_dir = {creds_dir!r}\n"
+                f"tfvars_dir = {tfvars_dir!r}\n"
+                "for conn in ('workspace', 'jira', 'confluence', 'slack', 'hubspot'):\n"
+                "    creds.write_connector_credentials(creds_dir, conn, {'client_secret': f'{conn}-secret'})\n"
+                "tfvars_path = os.path.join(tfvars_dir, 'terraform.tfvars')\n"
+                "cfg.update_tfvars(tfvars_path, {\n"
+                "    'customer_id': 'testcust',\n"
+                "    'jira_auth': {'client_id': 'jid', 'client_secret': 'jira-super-secret'},\n"
+                "    'hubspot_auth': {'oauth_access_token': 'hs-super-secret'},\n"
+                "    'workspace_oauth': {'client_id': 'wid', 'client_secret': 'ws-super-secret'},\n"
+                "    'confluence_auth': {'api_token': 'conf-super-secret'},\n"
+                "    'slack_auth': {'bot_token': 'slack-super-secret'},\n"
+                "})\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", child_script],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Subprocess failed under umask 000:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+            for conn in self.CONNECTOR_TF_VARS:
+                direct_path = os.path.join(creds_dir, f".env.{conn}")
+                self.assertTrue(os.path.isfile(direct_path), f"Missing {direct_path}")
+                mode = os.stat(direct_path).st_mode & 0o777
+                self.assertEqual(mode, 0o600, f"{direct_path} mode was {oct(mode)}, expected 0o600")
+
+                cfg_path = os.path.join(tfvars_dir, f".env.{conn}")
+                self.assertTrue(os.path.isfile(cfg_path), f"Missing {cfg_path} from update_tfvars")
+                cfg_mode = os.stat(cfg_path).st_mode & 0o777
+                self.assertEqual(cfg_mode, 0o600, f"{cfg_path} mode was {oct(cfg_mode)}, expected 0o600")
+
+            with open(os.path.join(tfvars_dir, "terraform.tfvars"), "r", encoding="utf-8") as f:
+                tfvars_text = f.read()
+            for leaked in ("jira-super-secret", "hs-super-secret", "ws-super-secret", "conf-super-secret", "slack-super-secret"):
+                self.assertNotIn(leaked, tfvars_text, f"Secret '{leaked}' must not be written to terraform.tfvars")
+
+    def test_make_plan_connectors_loads_all_five_credentials_without_shell_sourcing(self):
+        """make plan-connectors must pass all 5 TF_VAR_* credentials byte-identically to terraform without shell execution."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workdir = self._prepare_make_workdir(tmpdir)
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(stub_dir, exist_ok=True)
+            gcloud_stub = self._create_gcloud_stub(stub_dir, token="dummy-token")
+            tf_stub = self._create_terraform_stub(stub_dir)
+
+            pwn_marker = os.path.join(tmpdir, "pwn_make_plan")
+            payloads = {
+                "workspace": {"client_id": "ws-id", "client_secret": "ws-sec"},
+                "jira": {"client_id": "jira-id", "client_secret": f"j'$(touch {pwn_marker})-`touch {pwn_marker}`\nline2"},
+                "confluence": {"client_id": "conf-id", "api_token": "conf'tok$1"},
+                "slack": {"bot_token": "xoxb-slack'tok"},
+                "hubspot": {"oauth_access_token": "hs-tok$2"},
+            }
+            for conn, payload in payloads.items():
+                with open(os.path.join(workdir, f".env.{conn}"), "w", encoding="utf-8") as f:
+                    json.dump(payload, f)
+
+            env_dump = os.path.join(tmpdir, "tf_env.json")
+            env = self._clean_env_with_stubs(stub_dir)
+            env["STUB_TF_ENV_DUMP"] = env_dump
+
+            which_proc = subprocess.run(
+                ["bash", "-c", "command -v gcloud && command -v terraform"],
+                cwd=workdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                [line.strip() for line in which_proc.stdout.splitlines() if line.strip()],
+                [gcloud_stub, tf_stub],
+            )
+
+            proc = subprocess.run(
+                ["make", "plan-connectors"],
+                cwd=workdir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"make plan-connectors failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertFalse(os.path.exists(pwn_marker), "Shell injection executed during make plan-connectors!")
+
+            with open(env_dump, "r", encoding="utf-8") as f:
+                tf_env = json.load(f)
+            for conn, tf_var in self.CONNECTOR_TF_VARS.items():
+                self.assertIn(tf_var, tf_env, f"Expected {tf_var} in terraform env")
+                self.assertEqual(
+                    json.loads(tf_env[tf_var]),
+                    payloads[conn],
+                    f"{tf_var} in terraform env was not byte-identical to .env.{conn}",
+                )
+
+    def test_make_token_export_scoping(self):
+        """GOOGLE_OAUTH_ACCESS_TOKEN must reach terraform in plan-connectors, but NOT python3 in status or licenses-dryrun."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workdir = self._prepare_make_workdir(tmpdir)
+
+            # Part 1: make plan-connectors -> stub terraform receives GOOGLE_OAUTH_ACCESS_TOKEN == "dummy-token"
+            tf_stub_dir = os.path.join(tmpdir, "stubs_tf")
+            os.makedirs(tf_stub_dir, exist_ok=True)
+            self._create_gcloud_stub(tf_stub_dir, token="dummy-token")
+            self._create_terraform_stub(tf_stub_dir)
+
+            tf_env_dump = os.path.join(tmpdir, "tf_env.json")
+            env_tf = self._clean_env_with_stubs(tf_stub_dir)
+            env_tf["STUB_TF_ENV_DUMP"] = tf_env_dump
+
+            plan_proc = subprocess.run(
+                ["make", "plan-connectors"],
+                cwd=workdir,
+                env=env_tf,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                plan_proc.returncode,
+                0,
+                f"make plan-connectors failed:\nSTDOUT:\n{plan_proc.stdout}\nSTDERR:\n{plan_proc.stderr}",
+            )
+            with open(tf_env_dump, "r", encoding="utf-8") as f:
+                tf_env = json.load(f)
+            self.assertEqual(
+                tf_env.get("GOOGLE_OAUTH_ACCESS_TOKEN"),
+                "dummy-token",
+                "Expected GOOGLE_OAUTH_ACCESS_TOKEN='dummy-token' in terraform env during plan-connectors",
+            )
+
+            # Part 2: make status and make licenses-dryrun -> stub python3 must NOT receive GOOGLE_OAUTH_ACCESS_TOKEN
+            py_stub_dir = os.path.join(tmpdir, "stubs_py")
+            os.makedirs(py_stub_dir, exist_ok=True)
+            gcloud_stub = self._create_gcloud_stub(py_stub_dir, token="dummy-token")
+            py_stub = os.path.join(py_stub_dir, "python3")
+            with open(py_stub, "w", encoding="utf-8") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import json, os, sys\n"
+                    "with open(os.environ['STUB_PY_ENV_DUMP'], 'w', encoding='utf-8') as df:\n"
+                    "    json.dump(dict(os.environ), df)\n"
+                    "sys.exit(0)\n"
+                )
+            os.chmod(py_stub, 0o755)
+
+            env_py = self._clean_env_with_stubs(py_stub_dir)
+            which_proc = subprocess.run(
+                ["bash", "-c", "command -v gcloud && command -v python3"],
+                cwd=workdir,
+                env=env_py,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                [line.strip() for line in which_proc.stdout.splitlines() if line.strip()],
+                [gcloud_stub, py_stub],
+            )
+
+            for target in ("status", "licenses-dryrun"):
+                py_env_dump = os.path.join(tmpdir, f"py_env_{target}.json")
+                target_env = dict(env_py)
+                target_env["STUB_PY_ENV_DUMP"] = py_env_dump
+                proc = subprocess.run(
+                    ["make", target],
+                    cwd=workdir,
+                    env=target_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"make {target} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+                with open(py_env_dump, "r", encoding="utf-8") as f:
+                    py_env = json.load(f)
+                self.assertNotIn(
+                    "GOOGLE_OAUTH_ACCESS_TOKEN",
+                    py_env,
+                    f"make {target} must NOT export GOOGLE_OAUTH_ACCESS_TOKEN to child python3 process",
+                )
+
+    def test_plan_directory_0700_and_plan_files_0600_under_umask_000(self):
+        """plan-foundation, plan-governance, and plan-connectors under umask 000 must create .plans as 0700 and *.tfplan as 0600."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workdir = self._prepare_make_workdir(tmpdir)
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(stub_dir, exist_ok=True)
+            self._create_gcloud_stub(stub_dir, token="dummy-token")
+            self._create_terraform_stub(stub_dir)
+
+            env = self._clean_env_with_stubs(stub_dir)
+            targets = [
+                ("plan-foundation", "foundation.tfplan"),
+                ("plan-governance", "governance.tfplan"),
+                ("plan-connectors", "connectors.tfplan"),
+            ]
+            for target, plan_name in targets:
+                proc = subprocess.run(
+                    ["bash", "-c", f"umask 000 && make {target}"],
+                    cwd=workdir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"make {target} failed under umask 000:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+                plans_dir = os.path.join(workdir, ".plans")
+                plan_file = os.path.join(plans_dir, plan_name)
+                self.assertTrue(os.path.isdir(plans_dir), f".plans dir missing after {target}")
+                self.assertTrue(os.path.isfile(plan_file), f"{plan_file} missing after {target}")
+
+                dir_mode = os.stat(plans_dir).st_mode & 0o777
+                file_mode = os.stat(plan_file).st_mode & 0o777
+                self.assertEqual(dir_mode, 0o700, f".plans mode after {target} was {oct(dir_mode)}, expected 0o700")
+                self.assertEqual(file_mode, 0o600, f"{plan_name} mode after {target} was {oct(file_mode)}, expected 0o600")
+
+    def test_terraform_connector_params_sensitivity_contract(self):
+        """main.tf must wrap params and action_params on google_discovery_engine_data_connector.connectors in sensitive(...) and never unwrap secrets with nonsensitive()."""
+        main_tf_path = os.path.join(REPO_ROOT, "main.tf")
+        with open(main_tf_path, "r", encoding="utf-8") as f:
+            main_tf = f.read()
+
+        resource_match = re.search(
+            r'resource\s+"google_discovery_engine_data_connector"\s+"connectors"\s*\{(.*?)^\}',
+            main_tf,
+            re.DOTALL | re.MULTILINE,
+        )
+        self.assertIsNotNone(
+            resource_match,
+            'Could not locate resource "google_discovery_engine_data_connector" "connectors" in main.tf',
+        )
+        block = resource_match.group(1)
+
+        self.assertRegex(
+            block,
+            r"(?m)^\s*params\s*=\s*sensitive\(",
+            "google_discovery_engine_data_connector.connectors must wrap params in sensitive(...)",
+        )
+        self.assertRegex(
+            block,
+            r"(?m)^\s*action_params\s*=\s*sensitive\(",
+            "google_discovery_engine_data_connector.connectors must wrap action_params in sensitive(...)",
+        )
+
+        secret_fields = (
+            "client_secret",
+            "api_token",
+            "oauth_access_token",
+            "refresh_token",
+            "bot_token",
+            "user_token",
+            "service_key",
+            "private_app_access_token",
+            "bearer_token",
+            "password",
+        )
+        for field in secret_fields:
+            bad = re.search(rf"nonsensitive\([^\n]*\b{field}\b", main_tf)
+            self.assertIsNone(
+                bad,
+                f"main.tf must not unwrap secret field '{field}' with nonsensitive(): {bad.group(0) if bad else ''}",
+            )
 
 
 if __name__ == "__main__":

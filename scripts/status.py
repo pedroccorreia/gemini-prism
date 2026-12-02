@@ -18,6 +18,11 @@ import shutil
 import subprocess
 import sys
 
+try:
+    from scripts import credentials
+except ImportError:
+    import credentials
+
 
 PHASES = {
     0: "preflight_inputs",
@@ -574,13 +579,7 @@ def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check
     ) if isinstance(ws_actions_cfg, dict) else False)
 
     if enable_connectors and any_ws_actions:
-        has_ws_oauth = (
-            bool(os.environ.get("TF_VAR_workspace_oauth")) or
-            bool(os.environ.get("TF_VAR_workspace_auth")) or
-            os.path.exists(os.path.join(workdir, ".env.workspace")) or
-            (isinstance(tfvars.get("workspace_oauth"), dict) and bool(tfvars["workspace_oauth"].get("client_id"))) or
-            (isinstance(tfvars.get("workspace_auth"), dict) and bool(tfvars["workspace_auth"].get("client_id")))
-        )
+        has_ws_oauth = credentials.has_connector_credentials(workdir, "workspace", tfvars=tfvars)
         if not has_ws_oauth:
             return {
                 "phase": 2,

@@ -1,4 +1,4 @@
-.PHONY: status configure check-inputs enable-connectors plan-foundation apply-foundation plan-governance apply-governance dwd-checklist workspace-actions-checklist jira-checklist confluence-checklist slack-checklist people-checklist hubspot-checklist geap-checklist plan-connectors apply-connectors licenses-dryrun licenses licenses-list verify check-marketing package-marketing deploy-marketing test help
+.PHONY: status init configure check-inputs enable-connectors plan-foundation apply-foundation plan-governance apply-governance dwd-checklist workspace-actions-checklist jira-checklist confluence-checklist slack-checklist people-checklist hubspot-checklist geap-checklist plan-connectors apply-connectors licenses-dryrun licenses licenses-list verify check-marketing package-marketing deploy-marketing test help
 
 WAIT ?= 15m
 CUSTOMER ?=
@@ -33,6 +33,7 @@ help:
 	@echo ""
 	@echo "Available targets (pass CUSTOMER=<id> to isolate under deployments/<id>/):"
 	@echo "  status                      - Check deployment status & live phase"
+	@echo "  init                        - Scaffold terraform.tfvars.json from defaults without applying"
 	@echo "  configure                   - Run interactive connector onboarding & configuration wizard"
 	@echo "  check-inputs                - Audit Terraform inputs, missing variables, and Help Center links"
 	@echo "  enable-connectors           - Validate prerequisites and enable planned connectors for Stage 3"
@@ -61,6 +62,9 @@ help:
 
 status:
 	python3 scripts/status.py$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG)) $(ARGS)
+
+init:
+	python3 scripts/configure.py --init$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG)) $(ARGS)
 
 configure:
 	python3 scripts/configure.py$(if $(CUSTOMER_FLAG), $(CUSTOMER_FLAG)) $(ARGS)

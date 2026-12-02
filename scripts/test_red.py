@@ -7262,5 +7262,65 @@ class TestRelease6IsolationRemoteState(unittest.TestCase):
             )
 
 
+class TestStage0InitAndIntake(unittest.TestCase):
+    """Tests for ahead-of-time --init, --from-file, environments question, and billing_project warnings."""
+
+    def test_configure_init_scaffolds_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shutil.copy2(os.path.join(REPO_ROOT, "terraform.tfvars.example"), os.path.join(tmpdir, "terraform.tfvars.example"))
+            cmd = [sys.executable, os.path.join(REPO_ROOT, "scripts", "configure.py"), "--workdir", tmpdir, "--customer", "acme", "--init", "--json"]
+            res1 = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            data1 = json.loads(res1.stdout)
+            self.assertEqual(data1["status"], "initialized")
+            expected_cfg = os.path.join(tmpdir, "deployments", "acme", "terraform.tfvars.json")
+            self.assertTrue(os.path.exists(expected_cfg))
+
+            res2 = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            data2 = json.loads(res2.stdout)
+            self.assertEqual(data2["status"], "exists")
+
+    def test_configure_from_file_applies_and_validates_environments(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shutil.copy2(os.path.join(REPO_ROOT, "terraform.tfvars.example"), os.path.join(tmpdir, "terraform.tfvars.example"))
+            input_json = os.path.join(tmpdir, "seed.json")
+            with open(input_json, "w", encoding="utf-8") as f:
+                json.dump({
+                    "customer_id": "acme-smoke",
+                    "customer_name": "Acme Smoke",
+                    "environments": ["non-prod"],
+                    "project_id_prefix": "org-",
+                    "billing_project": "acme-quota-proj",
+                }, f)
+
+            res = subprocess.run(
+                [sys.executable, os.path.join(REPO_ROOT, "scripts", "configure.py"), "--workdir", tmpdir, "--customer", "acme", "--from-file", input_json, "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            out = json.loads(res.stdout)
+            self.assertEqual(out["status"], "applied")
+            saved = json.loads(open(os.path.join(tmpdir, "deployments", "acme", "terraform.tfvars.json"), encoding="utf-8").read())
+            self.assertEqual(saved["environments"], ["non-prod"])
+            self.assertEqual(saved["project_id_prefix"], "org-")
+            self.assertEqual(saved["billing_project"], "acme-quota-proj")
+
+            # Invalid environments rejected
+            bad = subprocess.run(
+                [sys.executable, os.path.join(REPO_ROOT, "scripts", "configure.py"), "--workdir", tmpdir, "--customer", "acme", "--apply-json", '{"environments": []}'],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+
+    def test_interactive_questions_includes_environments_and_audit_warns_on_null_billing_project(self):
+        questions = configure_module.get_interactive_questions()
+        env_q = next((q for q in questions if q.get("id") == "environments"), None)
+        self.assertIsNotNone(env_q)
+        self.assertTrue(env_q["is_multi_select"])
+        self.assertEqual([o["value"] for o in env_q["options"]], ["non-prod", "prod"])
+
+        audit = configure_module.audit_inputs({"customer_id": "acme", "billing_project": None, "sa_email": None})
+        self.assertIn("billing_project", audit["configured_variables"])
+        self.assertTrue(any("billing_project" in w for w in audit["warnings"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

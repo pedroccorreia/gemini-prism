@@ -410,6 +410,32 @@ def get_interactive_questions():
             "default": ["workspace"],
         },
         {
+            "id": "environments",
+            "header": "Target Environments",
+            "question": "Which GCP environments do you want to provision for this deployment?",
+            "type": "multi_select",
+            "is_multi_select": True,
+            "options": [
+                {
+                    "value": "non-prod",
+                    "label": "Non-Production (non-prod)",
+                    "description": "Provisions a dedicated non-prod project, groups, Search Engine, and connectors",
+                    "docs_url": "https://cloud.google.com/resource-manager/docs/creating-managing-projects",
+                    "help_url": "https://cloud.google.com/resource-manager/docs/creating-managing-projects",
+                    "doc_url": "https://cloud.google.com/resource-manager/docs/creating-managing-projects",
+                },
+                {
+                    "value": "prod",
+                    "label": "Production (prod)",
+                    "description": "Provisions a dedicated prod project, groups, Search Engine, and connectors",
+                    "docs_url": "https://cloud.google.com/resource-manager/docs/creating-managing-projects",
+                    "help_url": "https://cloud.google.com/resource-manager/docs/creating-managing-projects",
+                    "doc_url": "https://cloud.google.com/resource-manager/docs/creating-managing-projects",
+                },
+            ],
+            "default": ["non-prod", "prod"],
+        },
+        {
             "id": "geap_governance_mode",
             "header": "GEAP Agent Governance",
             "question": "Do you want to enable the GEAP Agent Governance Foundation (Agent Registry, Gateway, Model Armor & Topology APIs) during onboarding, or skip it?",
@@ -650,11 +676,27 @@ def audit_inputs(tfvars=None, planned_connectors=None, workdir="."):
     else:
         configured_variables["geap_governance_mode"] = gov_mode
 
+    for k in ("environments", "project_id_prefix", "folder_id", "billing_project"):
+        if k in tfvars and k not in configured_variables:
+            configured_variables[k] = tfvars[k]
+
+    warnings = []
+    if not tfvars.get("billing_project") and not tfvars.get("sa_email"):
+        warnings.append(
+            "billing_project is unset (null); local user ADC may fail with 403 quota-project errors "
+            "on Cloud Identity and Discovery Engine APIs. Set billing_project to an existing GCP project ID."
+        )
+    if is_placeholder(tfvars.get("workspace_admin_email")):
+        warnings.append(
+            "workspace_admin_email is still a placeholder; set it to a real Workspace Super Admin email."
+        )
+
     status = "ok" if not missing_variables else "missing_variables"
     return {
         "status": status,
         "configured_variables": configured_variables,
         "missing_variables": missing_variables,
+        "warnings": warnings,
         "planned_connectors": planned_connectors,
         "geap_governance_mode": gov_mode if gov_mode in ("none", "foundation") else "none",
     }
@@ -1061,6 +1103,13 @@ def print_human_audit(stage, planned_connectors, audit_data):
             print(f"  • {k:30} = {val}")
         print()
 
+    warnings = audit_data.get("warnings") or []
+    if warnings:
+        print(f"Warnings ({len(warnings)}):")
+        for w in warnings:
+            print(f"  [!] {w}")
+        print()
+
     missing = audit_data["missing_variables"]
     if missing:
         print(f"Missing / Placeholder Variables ({len(missing)}):")
@@ -1400,9 +1449,11 @@ def main():
     parser = argparse.ArgumentParser(
         description="Interactive Connector Onboarding Wizard & Input Variable Configuration Engine."
     )
+    parser.add_argument("--init", action="store_true", help="Scaffold terraform.tfvars.json from defaults without applying or mutating GCP.")
     parser.add_argument("--check", action="store_true", help="Audit variables against planned connectors.")
     parser.add_argument("--json", action="store_true", help="Output audit or operation result in JSON format.")
     parser.add_argument("--apply-json", help="JSON string containing configuration to apply non-interactively.")
+    parser.add_argument("--from-file", help="Path to a JSON file containing configuration updates to apply non-interactively.")
     parser.add_argument("--connectors", help="Comma-separated list of planned connectors (workspace,jira,confluence,slack,people_directory,hubspot).")
     parser.add_argument("--governance-mode", help="Optional GEAP Agent Governance posture: 'none' (skip) or 'foundation' (enable underlying APIs & Admin IAM).")
     parser.add_argument("--workspace-actions", help="Optional Google Workspace Actions toggle: 'true'/'enable' or 'false'/'skip'.")
@@ -1428,6 +1479,24 @@ def main():
         sys.exit(1)
     tfvars_path = os.path.abspath(args.tfvars_file) if args.tfvars_file else _prism_config.resolve_config_path(workdir)
     state_path = os.path.abspath(args.state_file) if args.state_file else os.path.join(workdir, "terraform.tfstate")
+
+    # -2. Ahead-of-Time Config Scaffolding (--init)
+    if args.init:
+        already_exists = os.path.exists(tfvars_path)
+        if not already_exists:
+            os.makedirs(os.path.dirname(tfvars_path) or workdir, exist_ok=True)
+            _prism_config.save_config_updates(tfvars_path, {}, stage=0, allow_enable=False, workdir=workdir)
+        if args.json:
+            print(json.dumps({
+                "status": "exists" if already_exists else "initialized",
+                "config_path": tfvars_path,
+            }, indent=2))
+        elif already_exists:
+            print(f"[INFO] Config already exists at {tfvars_path}.")
+        else:
+            print(f"[SUCCESS] Initialized config template at {tfvars_path}.")
+            print("Edit the file with your customer_id, customer_name, environments, project_id_prefix, folder_id, billing_account, and billing_project, then run 'make check-inputs'.")
+        sys.exit(0)
 
     # -1. One-way Legacy HCL Importer
     if args.import_hcl:
@@ -1464,7 +1533,7 @@ def main():
         return
 
     # 2. Check / Audit Mode
-    if args.check or (args.json and not args.apply_json and not args.connectors and not args.governance_mode and not args.workspace_actions and not args.set):
+    if args.check or (args.json and args.apply_json is None and not args.from_file and not args.connectors and not args.governance_mode and args.workspace_actions is None and not args.set):
         tfvars = _prism_config.read_config(tfvars_path, workdir=workdir) or {}
         planned = tfvars.get("planned_connectors", ["workspace"])
         stage = _determine_status(
@@ -1483,6 +1552,7 @@ def main():
                 "interactive_questions": get_interactive_questions(),
                 "configured_variables": audit_data["configured_variables"],
                 "missing_variables": audit_data["missing_variables"],
+                "warnings": audit_data.get("warnings", []),
                 "planned_connectors": planned,
                 "geap_governance_mode": audit_data["geap_governance_mode"],
                 "enable_workspace_actions": is_workspace_actions_enabled(tfvars),
@@ -1493,9 +1563,21 @@ def main():
 
         sys.exit(0 if audit_data["status"] == "ok" else 1)
 
-    # 3. Non-Interactive Apply Mode (--apply-json, --connectors, --governance-mode, --workspace-actions, --set)
+    # 3. Non-Interactive Apply Mode (--apply-json, --from-file, --connectors, --governance-mode, --workspace-actions, --set)
     updates = {}
-    is_apply_mode = (args.apply_json is not None) or bool(args.connectors) or bool(args.governance_mode) or (args.workspace_actions is not None) or bool(args.set)
+    is_apply_mode = (args.apply_json is not None) or bool(args.from_file) or bool(args.connectors) or bool(args.governance_mode) or (args.workspace_actions is not None) or bool(args.set)
+    if args.from_file:
+        from_path = os.path.abspath(args.from_file)
+        try:
+            with open(from_path, "r", encoding="utf-8") as f:
+                file_payload = json.load(f)
+        except Exception as e:
+            print(f"Error: Failed to load JSON from --from-file '{from_path}': {e}", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(file_payload, dict):
+            print(f"Error: --from-file '{from_path}' must contain a JSON object", file=sys.stderr)
+            sys.exit(1)
+        updates.update(file_payload)
     if args.apply_json is not None:
         try:
             payload = json.loads(args.apply_json)
@@ -1540,6 +1622,13 @@ def main():
                     updates[k] = v
 
     if is_apply_mode:
+        # Validate environments if specified
+        if "environments" in updates:
+            envs = updates["environments"]
+            if not isinstance(envs, list) or not envs or not all(isinstance(e, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", e) for e in envs):
+                print("Error: environments must be a non-empty list of lowercase alphanumeric/hyphenated strings (e.g. ['non-prod', 'prod'])", file=sys.stderr)
+                sys.exit(1)
+
         # Validate planned_connectors if specified
         if "planned_connectors" in updates:
             planned = updates["planned_connectors"]

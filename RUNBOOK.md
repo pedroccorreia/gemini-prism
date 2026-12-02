@@ -36,6 +36,20 @@ stateDiagram-v2
 > **State Mismatch Protection:** If a local `terraform.tfstate` exists containing `google_project` resources whose `project_id` does not match the customer identifier `${project_id_prefix}${customer_id}-<env>`, running `terraform apply` will destroy those existing projects.
 > `scripts/status.py` and `scripts/plan_guard.py` automatically detect state mismatches and refuse plan/apply actions. Never bypass this check by editing `.tf` files or force-applying.
 
+### Configuration Format (`terraform.tfvars.json`) & HCL Migration
+
+Prism uses native **`terraform.tfvars.json`** as its primary configuration format (read and written atomically by `scripts/_prism_config.py`), while remaining backwards-compatible with legacy HCL `terraform.tfvars`.
+
+To migrate an existing HCL `terraform.tfvars` to `terraform.tfvars.json`:
+
+```bash
+python3 scripts/_prism_config.py --import-hcl terraform.tfvars
+```
+
+- The importer writes `terraform.tfvars.json` and preserves a backup copy at `terraform.tfvars.bak`.
+- **Terraform loading order:** When both `terraform.tfvars` and `terraform.tfvars.json` exist in the working directory, Terraform loads both files — `terraform.tfvars.json` loads after `terraform.tfvars` and takes precedence on overlapping keys, while any non-overlapping keys defined only in `terraform.tfvars` remain active.
+- Once you verify the imported config (`make status` and a zero-diff `make plan-foundation` / `make plan-connectors`), remove or archive `terraform.tfvars` so only `terraform.tfvars.json` is active.
+
 ---
 
 ## Stage 0 — Preflight & Inputs
@@ -63,12 +77,12 @@ stateDiagram-v2
      ```bash
      python3 scripts/configure.py --apply-json '{"planned_connectors": ["workspace", "jira"], "geap_governance_mode": "foundation", "customer_id": "acme"}'
      ```
-   - **Manual Configuration**: Alternatively, copy template `cp terraform.tfvars.example terraform.tfvars` and edit customer values.
+   - **Manual Configuration**: Alternatively, edit `terraform.tfvars.json` directly (or copy `cp terraform.tfvars.example terraform.tfvars` for legacy HCL).
 3. Audit configured vs. missing variables:
    ```bash
    make check-inputs
    ```
-   Audits `terraform.tfvars` against `planned_connectors`, surfacing missing/placeholder variables, step-by-step lookup guides, Admin Console URLs, CLI lookup commands, required IAM roles, and official Help Center links.
+   Audits `terraform.tfvars.json` (or legacy `terraform.tfvars`) against `planned_connectors`, surfacing missing/placeholder variables, step-by-step lookup guides, Admin Console URLs, CLI lookup commands, required IAM roles, and official Help Center links.
 4. Stage 0 Deployment Safety Guard:
    Verify that `planned_connectors` records customer intent (e.g. `["workspace", "jira"]`), while `enable_connectors = false`, `enable_jira_connector = false`, and `enable_people_directory_connector = false` remain `false` during Stage 0 to protect Stage 1 Foundation and Stage 2 Human Gates.
 5. Run Terraform initialization and validation:
@@ -90,7 +104,7 @@ stateDiagram-v2
 **Checklist:**
 - [ ] Required tools verified in PATH
 - [ ] Active GCP account authenticated with Workspace **Groups Admin** rights
-- [ ] `planned_connectors` selected and `terraform.tfvars` populated with non-placeholder values
+- [ ] `planned_connectors` selected and `terraform.tfvars.json` (or legacy `terraform.tfvars`) populated with non-placeholder values
 - [ ] `make check-inputs` audits clean with 0 missing variables
 - [ ] Initial `terraform init` and `terraform validate` pass
 

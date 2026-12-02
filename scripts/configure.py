@@ -28,9 +28,12 @@ import urllib.error
 import urllib.request
 
 try:
-    from scripts import credentials
+    from scripts import _prism_config, credentials
+    from scripts.status import determine_status as _determine_status
 except ImportError:
+    import _prism_config
     import credentials
+    from status import determine_status as _determine_status
 
 # Optional POSIX raw terminal support
 try:
@@ -382,212 +385,6 @@ def is_valid_workspace_admin_email(val):
     return bool(local_part and domain_part)
 
 
-def _parse_flat_map(raw_map):
-    """Parse a flat HCL map body into a Python dict."""
-    inner = {}
-    for mk, raw_items in re.findall(r'"?([a-zA-Z0-9_-]+)"?\s*=\s*\[(.*?)\]', raw_map, re.DOTALL):
-        inner[mk] = re.findall(r'["\']([^"\']*)["\']', raw_items)
-    raw_map_clean = re.sub(r'"?([a-zA-Z0-9_-]+)"?\s*=\s*\[.*?\]', '', raw_map, flags=re.DOTALL)
-    for mk, mv in re.findall(r'"?([a-zA-Z0-9_-]+)"?\s*=\s*"([^"]*)"', raw_map_clean):
-        if mk not in inner:
-            inner[mk] = mv
-    for mk, mv in re.findall(r'"?([a-zA-Z0-9_-]+)"?\s*=\s*([a-zA-Z0-9_./:-]+)\b', raw_map_clean):
-        if mk not in inner:
-            if mv.lower() == "true":
-                inner[mk] = True
-            elif mv.lower() == "false":
-                inner[mk] = False
-            elif mv.lower() == "null":
-                inner[mk] = None
-            elif mv.isdigit():
-                inner[mk] = int(mv)
-            else:
-                inner[mk] = mv
-    return inner
-
-
-def _extract_balanced_blocks(text):
-    """Extract top-level `key = { ... }` blocks using balanced brace counting."""
-    blocks = []
-    spans = []
-    pattern = re.compile(r'^[ \t]*([a-zA-Z0-9_-]+)[ \t]*=[ \t]*\{', re.MULTILINE)
-    pos = 0
-    while pos < len(text):
-        m = pattern.search(text, pos)
-        if not m:
-            break
-        key = m.group(1)
-        brace_start = m.end() - 1
-        depth = 0
-        i = brace_start
-        in_str = False
-        while i < len(text):
-            ch = text[i]
-            if ch == '"' and (i == 0 or text[i - 1] != '\\'):
-                in_str = not in_str
-            elif not in_str:
-                if ch == '{':
-                    depth += 1
-                elif ch == '}':
-                    depth -= 1
-                    if depth == 0:
-                        break
-            i += 1
-        if depth == 0 and i < len(text):
-            blocks.append((key, text[brace_start + 1:i]))
-            spans.append((m.start(), i + 1))
-            pos = i + 1
-        else:
-            pos = m.end()
-
-    if not spans:
-        return blocks, text
-    parts = []
-    last = 0
-    for s, e in spans:
-        parts.append(text[last:s])
-        last = e
-    parts.append(text[last:])
-    return blocks, "".join(parts)
-
-
-def parse_tfvars(tfvars_path):
-    """
-    Lightweight, robust parser for terraform.tfvars without external dependencies.
-    Extracts strings, booleans, lists, and maps (including nested map-of-objects).
-    """
-    if not os.path.exists(tfvars_path):
-        return None
-
-    data = {}
-    with open(tfvars_path, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    # Remove single-line comments (# or //)
-    lines = []
-    for line in content.splitlines():
-        line = re.sub(r'(?<!:)\/\/.*$', '', line)
-        line = re.sub(r'#.*$', '', line)
-        lines.append(line)
-    clean_text = "\n".join(lines)
-
-    # Extract top-level maps using balanced brace matching
-    map_blocks, text_without_maps = _extract_balanced_blocks(clean_text)
-    for k, raw_map in map_blocks:
-        raw_map_no_empty = re.sub(r'([a-zA-Z0-9_-]+)\s*=\s*\{\s*\}', '', raw_map)
-        sub_blocks, remainder = _extract_balanced_blocks(raw_map_no_empty)
-        if sub_blocks:
-            nested = _parse_flat_map(remainder)
-            for sk, sraw in sub_blocks:
-                nested[sk] = _parse_flat_map(sraw)
-            data[k] = nested
-        else:
-            data[k] = _parse_flat_map(raw_map_no_empty)
-
-    # Match strings
-    for k, v in re.findall(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*"([^"]*)"', text_without_maps, re.MULTILINE):
-        data[k] = v
-
-    # Match booleans
-    for k, v in re.findall(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*(true|false)\b', text_without_maps, re.MULTILINE):
-        data[k] = (v.lower() == "true")
-
-    # Match lists
-    for k, raw_items in re.findall(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*\[(.*?)\]', text_without_maps, re.MULTILINE | re.DOTALL):
-        items = re.findall(r'["\']([^"\']*)["\']', raw_items)
-        data[k] = items
-
-    return data
-
-
-def parse_state(state_path):
-    """Parse local terraform.tfstate if it exists."""
-    if not os.path.exists(state_path):
-        return None
-    try:
-        with open(state_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if not isinstance(data, dict):
-                return {"_error": f"expected JSON object, got {type(data).__name__}"}
-            return data
-    except Exception as e:
-        return {"_error": str(e)}
-
-
-def determine_stage(workdir=".", state_path=None, tfvars_path=None):
-    """
-    Determine current live deployment stage (0 to 5) consistent with status.py.
-    Stage 0: Preflight / Inputs
-    Stage 1: Foundation Apply
-    Stage 2: DWD / Jira Authorization Gate
-    Stage 3: Connectors & Search Engines Apply
-    Stage 4: Licensing
-    Stage 5: Verification Complete
-    """
-    actual_tfvars = tfvars_path or os.path.join(workdir, "terraform.tfvars")
-    tfvars = parse_tfvars(actual_tfvars)
-    if tfvars is None:
-        return 0
-
-    required_keys = ["customer_id", "customer_name", "company_domain", "workspace_customer_id", "billing_account"]
-    for k in required_keys:
-        if is_placeholder(tfvars.get(k)):
-            return 0
-
-    actual_state = state_path or os.path.join(workdir, "terraform.tfstate")
-    state = parse_state(actual_state)
-    if isinstance(state, dict) and "_error" in state:
-        return 0
-    if not state:
-        return 1
-
-    outputs = state.get("outputs", {})
-    project_ids = outputs.get("project_ids", {}).get("value", {})
-    envs = tfvars.get("environments", ["non-prod", "prod"])
-    if not project_ids or not all(e in project_ids for e in envs):
-        return 1
-
-    # Foundation is complete -> Stage 2 or beyond
-    enable_connectors = tfvars.get("enable_connectors", False)
-    enable_jira = tfvars.get("enable_jira_connector", False)
-    enable_confluence = tfvars.get("enable_confluence_connector", False)
-    enable_slack = tfvars.get("enable_slack_connector", False)
-    enable_directory = tfvars.get("enable_people_directory_connector", False)
-    enable_hubspot = tfvars.get("enable_hubspot_connector", False)
-
-    if not enable_connectors and not enable_jira and not enable_confluence and not enable_slack and not enable_directory and not enable_hubspot:
-        return 2
-
-    # Check Jira if enabled
-    if enable_jira:
-        jira_cfg = tfvars.get("jira_config", {})
-        instance_uri = str(jira_cfg.get("instance_uri", "")).strip()
-        if not instance_uri or "example.atlassian.net" in instance_uri:
-            return 2
-
-    # Check Slack if enabled
-    if enable_slack:
-        slack_cfg = tfvars.get("slack_config", {})
-        instance_uri = str(slack_cfg.get("instance_uri", "")).strip()
-        team_id = str(slack_cfg.get("team_id", "")).strip()
-        uri_invalid = (not instance_uri or "example.slack.com" in instance_uri.lower())
-        team_invalid = (not team_id or team_id.upper() in ("T00000000", "E00000000"))
-        if (uri_invalid and team_invalid) or "example.slack.com" in instance_uri.lower() or team_id.upper() in ("T00000000", "E00000000"):
-            return 2
-
-    search_engines = outputs.get("search_engine_names", {}).get("value", {})
-    assistants = outputs.get("assistant_names", {}).get("value", {})
-    if not search_engines or not assistants:
-        return 3
-
-    license_config = tfvars.get("license_config_id", "")
-    subscription = tfvars.get("subscription_id", "")
-    if is_placeholder(license_config) or is_placeholder(subscription):
-        return 4
-
-    return 5
-
-
 def get_interactive_questions():
     """
     Return interactive_questions schema array for coding harness agents (ask_question, AskUserQuestion).
@@ -861,271 +658,6 @@ def audit_inputs(tfvars=None, planned_connectors=None, workdir="."):
         "planned_connectors": planned_connectors,
         "geap_governance_mode": gov_mode if gov_mode in ("none", "foundation") else "none",
     }
-
-
-def update_tfvars(tfvars_path, updates, stage=0, allow_enable=False, workdir="."):
-    """
-    Update terraform.tfvars preserving comments and formatting.
-    If in Stage 0 and allow_enable is False, forces enable_* = false.
-    """
-    dir_name = os.path.dirname(tfvars_path) or "."
-    example_path = os.path.join(dir_name, "terraform.tfvars.example")
-    if not os.path.exists(example_path) and workdir:
-        candidate = os.path.join(workdir, "terraform.tfvars.example")
-        if os.path.exists(candidate):
-            example_path = candidate
-
-    if os.path.exists(tfvars_path):
-        with open(tfvars_path, "r", encoding="utf-8") as f:
-            content = f.read()
-    elif os.path.exists(example_path):
-        with open(example_path, "r", encoding="utf-8") as f:
-            content = f.read()
-    else:
-        content = "# Gemini Prism Terraform Configuration\n"
-
-    # Stage 0 Safety Guard
-    if stage == 0 and not allow_enable:
-        updates["enable_connectors"] = False
-        updates["enable_jira_connector"] = False
-        updates["enable_confluence_connector"] = False
-        updates["enable_slack_connector"] = False
-        updates["enable_people_directory_connector"] = False
-        updates["enable_hubspot_connector"] = False
-
-    # 1. Update planned_connectors
-    if "planned_connectors" in updates:
-        val_str = json.dumps(updates["planned_connectors"])
-        line = f"planned_connectors   = {val_str}"
-        if re.search(r'^\s*planned_connectors\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'^\s*planned_connectors\s*=.*$', line, content, flags=re.MULTILINE)
-        elif re.search(r'^\s*enable_connectors\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'(^\s*enable_connectors\s*=.*$)', f"{line}\n\\1", content, flags=re.MULTILINE)
-        else:
-            content += f"\n{line}\n"
-
-    # 1.5 Update geap_governance_mode
-    if "geap_governance_mode" in updates and updates["geap_governance_mode"] is not None:
-        gov_val = str(updates["geap_governance_mode"]).strip().lower()
-        gov_line = f'geap_governance_mode = "{gov_val}"'
-        if re.search(r'^\s*geap_governance_mode\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'^\s*geap_governance_mode\s*=.*$', gov_line, content, flags=re.MULTILINE)
-        elif re.search(r'^\s*planned_connectors\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'(^\s*planned_connectors\s*=.*$)', f"\\1\n{gov_line}", content, flags=re.MULTILINE)
-        elif re.search(r'^\s*enable_connectors\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'(^\s*enable_connectors\s*=.*$)', f"{gov_line}\n\\1", content, flags=re.MULTILINE)
-        else:
-            content += f"\n{gov_line}\n"
-
-    # 1.55 Update admin_feature_profile
-    if "admin_feature_profile" in updates and updates["admin_feature_profile"] is not None:
-        prof_val = str(updates["admin_feature_profile"]).strip().lower()
-        prof_line = f'admin_feature_profile    = "{prof_val}"'
-        if re.search(r'^\s*admin_feature_profile\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'^\s*admin_feature_profile\s*=.*$', prof_line, content, flags=re.MULTILINE)
-        elif re.search(r'^\s*planned_connectors\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'(^\s*planned_connectors\s*=.*$)', f"\\1\n{prof_line}", content, flags=re.MULTILINE)
-        elif re.search(r'^\s*enable_connectors\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'(^\s*enable_connectors\s*=.*$)', f"{prof_line}\n\\1", content, flags=re.MULTILINE)
-        else:
-            content += f"\n{prof_line}\n"
-
-    # 1.6 Update enable_workspace_actions and workspace_actions_config
-    if "enable_workspace_actions" in updates and updates["enable_workspace_actions"] is not None:
-        raw_ws_act = updates["enable_workspace_actions"]
-        ws_act_bool = raw_ws_act if isinstance(raw_ws_act, bool) else str(raw_ws_act).strip().lower() in ("true", "1", "yes", "enable", "enabled")
-        ws_act_str = "true" if ws_act_bool else "false"
-        ws_act_line = f"enable_workspace_actions = {ws_act_str}"
-        if re.search(r'^\s*enable_workspace_actions\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'^\s*enable_workspace_actions\s*=.*$', ws_act_line, content, flags=re.MULTILINE)
-        elif re.search(r'^\s*workspace_connectors\s*=.*$', content, re.MULTILINE):
-            content = re.sub(r'(^\s*workspace_connectors\s*=.*$)', f"\\1\n{ws_act_line}", content, flags=re.MULTILINE)
-        else:
-            content += f"\n{ws_act_line}\n"
-
-        def replace_ws_actions_block(m):
-            block = m.group(0)
-            return re.sub(r'(enable_actions\s*=\s*)(true|false)\b', f'\\g<1>{ws_act_str}', block)
-
-        content = re.sub(
-            r'workspace_actions_config\s*=\s*\{(?:\s*[a-z_]+\s*=\s*\{.*?\}\s*)+\}',
-            replace_ws_actions_block,
-            content,
-            flags=re.DOTALL,
-        )
-
-    # 2. Update enable_* flags
-    for flag in [
-        "enable_connectors",
-        "enable_jira_connector",
-        "enable_confluence_connector",
-        "enable_slack_connector",
-        "enable_people_directory_connector",
-        "enable_hubspot_connector",
-    ]:
-        if flag in updates:
-            val_bool = "true" if updates[flag] else "false"
-            spacing = "    " if flag == "enable_connectors" else " "
-            line = f"{flag}{spacing}= {val_bool}"
-            if re.search(r'^\s*' + re.escape(flag) + r'\s*=.*$', content, re.MULTILINE):
-                content = re.sub(r'^\s*' + re.escape(flag) + r'\s*=.*$', line, content, flags=re.MULTILINE)
-            else:
-                content += f"\n{line}\n"
-
-    # 3. Update Jira, Slack, & HubSpot config nested properties
-    jira_uri = updates.get("jira_instance_uri") or updates.get("jira_config.instance_uri")
-    if jira_uri:
-        def replace_jira_uri(m):
-            block = m.group(0)
-            if re.search(r'instance_uri\s*=\s*"[^"]*"', block):
-                return re.sub(r'instance_uri\s*=\s*"[^"]*"', f'instance_uri        = "{jira_uri}"', block)
-            return block
-        content = re.sub(r'jira_config\s*=\s*\{.*?\}', replace_jira_uri, content, flags=re.DOTALL)
-
-    jira_id = updates.get("jira_instance_id") or updates.get("jira_config.instance_id")
-    if jira_id:
-        def replace_jira_id(m):
-            block = m.group(0)
-            if re.search(r'instance_id\s*=\s*"[^"]*"', block):
-                return re.sub(r'instance_id\s*=\s*"[^"]*"', f'instance_id         = "{jira_id}"', block)
-            return block
-        content = re.sub(r'jira_config\s*=\s*\{.*?\}', replace_jira_id, content, flags=re.DOTALL)
-
-    slack_uri = updates.get("slack_instance_uri") or updates.get("slack_config.instance_uri")
-    if slack_uri:
-        def replace_slack_uri(m):
-            block = m.group(0)
-            if re.search(r'instance_uri\s*=\s*"[^"]*"', block):
-                return re.sub(r'instance_uri\s*=\s*"[^"]*"', f'instance_uri                 = "{slack_uri}"', block)
-            return block
-        content = re.sub(r'slack_config\s*=\s*\{.*?\}', replace_slack_uri, content, flags=re.DOTALL)
-
-    slack_tid = updates.get("slack_team_id") or updates.get("slack_config.team_id")
-    if slack_tid:
-        def replace_slack_tid(m):
-            block = m.group(0)
-            if re.search(r'team_id\s*=\s*"[^"]*"', block):
-                return re.sub(r'team_id\s*=\s*"[^"]*"', f'team_id                      = "{slack_tid}"', block)
-            return block
-        content = re.sub(r'slack_config\s*=\s*\{.*?\}', replace_slack_tid, content, flags=re.DOTALL)
-
-    hubspot_uri = updates.get("hubspot_instance_uri") or updates.get("hubspot_config.instance_uri")
-    if hubspot_uri:
-        def replace_hubspot_uri(m):
-            block = m.group(0)
-            if re.search(r'instance_uri\s*=\s*"[^"]*"', block):
-                return re.sub(r'instance_uri\s*=\s*"[^"]*"', f'instance_uri                 = "{hubspot_uri}"', block)
-            return block
-        content = re.sub(r'hubspot_config\s*=\s*\{.*?\}', replace_hubspot_uri, content, flags=re.DOTALL)
-
-    hubspot_pid = updates.get("hubspot_portal_id") or updates.get("hubspot_config.portal_id")
-    if hubspot_pid:
-        def replace_hubspot_pid(m):
-            block = m.group(0)
-            if re.search(r'portal_id\s*=\s*"[^"]*"', block):
-                return re.sub(r'portal_id\s*=\s*"[^"]*"', f'portal_id                    = "{hubspot_pid}"', block)
-            return block
-        content = re.sub(r'hubspot_config\s*=\s*\{.*?\}', replace_hubspot_pid, content, flags=re.DOTALL)
-
-    hs_act_raw = updates.get("hubspot_enable_actions") if "hubspot_enable_actions" in updates else updates.get("hubspot_config.enable_actions")
-    if hs_act_raw is not None:
-        hs_act_bool = hs_act_raw if isinstance(hs_act_raw, bool) else str(hs_act_raw).strip().lower() in ("true", "1", "yes", "enable", "enabled")
-        hs_act_str = "true" if hs_act_bool else "false"
-        def replace_hubspot_actions(m):
-            block = m.group(0)
-            if re.search(r'enable_actions\s*=\s*(true|false)\b', block):
-                return re.sub(r'(enable_actions\s*=\s*)(true|false)\b', f'\\g<1>{hs_act_str}', block)
-            return block
-        content = re.sub(r'hubspot_config\s*=\s*\{.*?\}', replace_hubspot_actions, content, flags=re.DOTALL)
-
-    # 4. Update top-level variables
-    skip_keys = {
-        "planned_connectors",
-        "geap_governance_mode",
-        "enable_workspace_actions",
-        "enable_connectors",
-        "enable_jira_connector",
-        "enable_confluence_connector",
-        "enable_slack_connector",
-        "enable_people_directory_connector",
-        "enable_hubspot_connector",
-        "jira_instance_uri",
-        "jira_instance_id",
-        "jira_config.instance_uri",
-        "jira_config.instance_id",
-        "jira_auth",
-        "confluence_auth",
-        "slack_instance_uri",
-        "slack_team_id",
-        "slack_config.instance_uri",
-        "slack_config.team_id",
-        "slack_auth",
-        "hubspot_instance_uri",
-        "hubspot_portal_id",
-        "hubspot_enable_actions",
-        "hubspot_config.instance_uri",
-        "hubspot_config.portal_id",
-        "hubspot_config.enable_actions",
-        "hubspot_auth",
-        "workspace_oauth",
-        "workspace_auth",
-    }
-    for k, v in updates.items():
-        if k in skip_keys:
-            continue
-        if isinstance(v, bool):
-            val_repr = "true" if v else "false"
-        elif isinstance(v, (int, float)):
-            val_repr = str(v)
-        elif v is None:
-            val_repr = "null"
-        elif isinstance(v, list):
-            val_repr = json.dumps(v)
-        elif isinstance(v, dict):
-            inner_lines = []
-            for dk, dv in v.items():
-                if isinstance(dv, bool):
-                    dvr = "true" if dv else "false"
-                elif isinstance(dv, (int, float)):
-                    dvr = str(dv)
-                elif dv is None:
-                    dvr = "null"
-                elif isinstance(dv, list):
-                    dvr = json.dumps(dv)
-                else:
-                    dvr = f'"{dv}"'
-                inner_lines.append(f"  {dk:20} = {dvr}")
-            val_repr = "{\n" + "\n".join(inner_lines) + "\n}"
-        else:
-            val_repr = f'"{v}"'
-
-        pattern = r'^\s*' + re.escape(k) + r'\s*=.*$'
-        if re.search(pattern, content, re.MULTILINE):
-            content = re.sub(pattern, f"{k:21} = {val_repr}", content, flags=re.MULTILINE)
-        else:
-            content += f"\n{k:21} = {val_repr}\n"
-
-    # Write 0600 JSON credential files via credentials.py (never into terraform.tfvars)
-    credential_updates = (
-        ("workspace", updates.get("workspace_oauth") or updates.get("workspace_auth")),
-        ("jira", updates.get("jira_auth")),
-        ("confluence", updates.get("confluence_auth")),
-        ("slack", updates.get("slack_auth")),
-        ("hubspot", updates.get("hubspot_auth")),
-    )
-    for connector_name, raw_auth in credential_updates:
-        if not raw_auth:
-            continue
-        if isinstance(raw_auth, dict):
-            payload = raw_auth
-        elif connector_name == "hubspot" and not str(raw_auth).strip().startswith("{"):
-            payload = {"oauth_access_token": str(raw_auth).strip()}
-        else:
-            payload = str(raw_auth).strip()
-        credentials.write_connector_credentials(dir_name, connector_name, payload)
-
-    with open(tfvars_path, "w", encoding="utf-8") as f:
-        f.write(content)
 
 
 def print_boxed_help(topic=None):
@@ -1556,7 +1088,7 @@ def enable_connectors(workdir=".", state_path=None, tfvars_path=None, json_outpu
     Verifies that all prerequisites and credentials for planned_connectors are satisfied,
     then flips enable_* = true in terraform.tfvars.
     """
-    actual_tfvars = tfvars_path or os.path.join(workdir, "terraform.tfvars")
+    actual_tfvars = _prism_config.resolve_config_path(workdir, tfvars_path)
     if not os.path.exists(actual_tfvars):
         msg = f"Configuration file not found: {actual_tfvars}. Run 'python3 scripts/configure.py' first."
         if json_output:
@@ -1565,10 +1097,16 @@ def enable_connectors(workdir=".", state_path=None, tfvars_path=None, json_outpu
             print(f"[ERROR] {msg}", file=sys.stderr)
         sys.exit(1)
 
-    tfvars = parse_tfvars(actual_tfvars) or {}
+    tfvars = _prism_config.read_config(actual_tfvars, workdir=workdir) or {}
     planned = tfvars.get("planned_connectors", ["workspace"])
 
-    stage = determine_stage(workdir, state_path, actual_tfvars)
+    stage = _determine_status(
+        workdir=workdir,
+        state_path=state_path,
+        tfvars_path=actual_tfvars,
+        skip_auth_check=True,
+        skip_tools_check=True,
+    )["phase"]
     if stage < 2:
         msg = "Stage 1 Foundation must be applied before enabling connectors. Run 'make plan-foundation && make apply-foundation'."
         if json_output:
@@ -1655,7 +1193,7 @@ def enable_connectors(workdir=".", state_path=None, tfvars_path=None, json_outpu
         "enable_people_directory_connector": ("people_directory" in planned),
         "enable_hubspot_connector": ("hubspot" in planned),
     }
-    update_tfvars(actual_tfvars, updates, stage=stage, allow_enable=True, workdir=workdir)
+    _prism_config.save_config_updates(actual_tfvars, updates, stage=stage, allow_enable=True, workdir=workdir)
 
     if json_output:
         print(json.dumps({
@@ -1665,7 +1203,7 @@ def enable_connectors(workdir=".", state_path=None, tfvars_path=None, json_outpu
         }, indent=2))
     else:
         print("=" * 80)
-        print("[SUCCESS] Planned connectors enabled in terraform.tfvars:")
+        print(f"[SUCCESS] Planned connectors enabled in {os.path.basename(actual_tfvars)}:")
         print(f"  • enable_connectors                 = {str(updates['enable_connectors']).lower()}")
         print(f"  • enable_jira_connector             = {str(updates['enable_jira_connector']).lower()}")
         print(f"  • enable_confluence_connector       = {str(updates['enable_confluence_connector']).lower()}")
@@ -1712,9 +1250,9 @@ def sync_workspace_actions(workdir=".", state_path=None, tfvars_path=None):
     Terraform's google_discovery_engine_data_connector omits it on create/update.
     Returns (synced_count, failed_count).
     """
-    actual_tfvars = tfvars_path or os.path.join(workdir, "terraform.tfvars")
+    actual_tfvars = _prism_config.resolve_config_path(workdir, tfvars_path)
     actual_state = state_path or os.path.join(workdir, "terraform.tfstate")
-    tfvars = parse_tfvars(actual_tfvars) or {}
+    tfvars = _prism_config.read_config(actual_tfvars, workdir=workdir) or {}
 
     ws_enabled = is_workspace_actions_enabled(tfvars)
     hubspot_cfg = tfvars.get("hubspot_config") if isinstance(tfvars.get("hubspot_config"), dict) else {}
@@ -1872,14 +1410,38 @@ def main():
     parser.add_argument("--set", action="append", default=[], help="Set variable key=value (can be used multiple times).")
     parser.add_argument("--enable-connectors", action="store_true", help="Stage 2 helper: Validate prerequisites and flip enable_* = true.")
     parser.add_argument("--workdir", default=".", help="Root directory of Terraform configuration.")
-    parser.add_argument("--tfvars-file", help="Path to terraform.tfvars file override.")
+    parser.add_argument("--tfvars-file", help="Path to terraform.tfvars.json or terraform.tfvars file override.")
+    parser.add_argument("--import-hcl", help="Import a legacy HCL terraform.tfvars file into terraform.tfvars.json (preserving a .bak backup).")
     parser.add_argument("--state-file", help="Path to terraform.tfstate file override.")
     parser.add_argument("--non-interactive", action="store_true", help="Force non-interactive mode.")
 
     args = parser.parse_args()
     workdir = os.path.abspath(args.workdir)
-    tfvars_path = os.path.abspath(args.tfvars_file) if args.tfvars_file else os.path.join(workdir, "terraform.tfvars")
+    tfvars_path = os.path.abspath(args.tfvars_file) if args.tfvars_file else _prism_config.resolve_config_path(workdir)
     state_path = os.path.abspath(args.state_file) if args.state_file else os.path.join(workdir, "terraform.tfstate")
+
+    # -1. One-way Legacy HCL Importer
+    if args.import_hcl:
+        hcl_src = os.path.abspath(args.import_hcl)
+        json_dst = os.path.abspath(args.tfvars_file) if args.tfvars_file else os.path.join(workdir, "terraform.tfvars.json")
+        try:
+            imported = _prism_config.import_hcl_to_json(hcl_src, json_path=json_dst, backup=True)
+        except Exception as e:
+            if args.json:
+                print(json.dumps({"status": "error", "message": str(e)}, indent=2))
+            else:
+                print(f"[ERROR] Failed to import {hcl_src}: {e}", file=sys.stderr)
+            sys.exit(1)
+        if args.json:
+            print(json.dumps({
+                "status": "imported",
+                "source": hcl_src,
+                "destination": json_dst,
+                "keys": sorted(imported.keys()),
+            }, indent=2))
+        else:
+            print(f"[SUCCESS] Imported {hcl_src} -> {json_dst} (backup saved to {hcl_src}.bak).")
+        sys.exit(0)
 
     # 0. Post-Apply Workspace ActionConfig Sync
     if args.sync_workspace_actions:
@@ -1893,9 +1455,15 @@ def main():
 
     # 2. Check / Audit Mode
     if args.check or (args.json and not args.apply_json and not args.connectors and not args.governance_mode and not args.workspace_actions and not args.set):
-        tfvars = parse_tfvars(tfvars_path) or {}
+        tfvars = _prism_config.read_config(tfvars_path, workdir=workdir) or {}
         planned = tfvars.get("planned_connectors", ["workspace"])
-        stage = determine_stage(workdir, state_path, tfvars_path)
+        stage = _determine_status(
+            workdir=workdir,
+            state_path=state_path,
+            tfvars_path=tfvars_path,
+            skip_auth_check=True,
+            skip_tools_check=True,
+        )["phase"]
         audit_data = audit_inputs(tfvars, planned, workdir=workdir)
 
         if args.json:
@@ -2004,8 +1572,14 @@ def main():
                 sys.exit(1)
             updates["assistant_web_grounding_type"] = wg_type.strip().upper()
 
-        stage = determine_stage(workdir, state_path, tfvars_path)
-        update_tfvars(tfvars_path, updates, stage=stage, allow_enable=False, workdir=workdir)
+        stage = _determine_status(
+            workdir=workdir,
+            state_path=state_path,
+            tfvars_path=tfvars_path,
+            skip_auth_check=True,
+            skip_tools_check=True,
+        )["phase"]
+        _prism_config.save_config_updates(tfvars_path, updates, stage=stage, allow_enable=False, workdir=workdir)
 
         if args.json:
             print(json.dumps({
@@ -2020,8 +1594,14 @@ def main():
         sys.exit(0)
 
     # 4. Mode B: Interactive Onboarding Wizard
-    stage = determine_stage(workdir, state_path, tfvars_path)
-    tfvars = parse_tfvars(tfvars_path) or {}
+    stage = _determine_status(
+        workdir=workdir,
+        state_path=state_path,
+        tfvars_path=tfvars_path,
+        skip_auth_check=True,
+        skip_tools_check=True,
+    )["phase"]
+    tfvars = _prism_config.read_config(tfvars_path, workdir=workdir) or {}
     current_planned = tfvars.get("planned_connectors", ["workspace"])
     current_gov_mode = str(tfvars.get("geap_governance_mode", "none")).strip().lower()
     if current_gov_mode not in ("none", "foundation"):
@@ -2107,7 +1687,7 @@ def main():
         chosen_feature_profile = interactive_single_select(prof_prompt_title, ADMIN_FEATURE_PROFILE_OPTIONS, current_feature_profile)
     wizard_updates["admin_feature_profile"] = chosen_feature_profile
 
-    update_tfvars(tfvars_path, wizard_updates, stage=stage, allow_enable=False, workdir=workdir)
+    _prism_config.save_config_updates(tfvars_path, wizard_updates, stage=stage, allow_enable=False, workdir=workdir)
 
     print()
     print("=" * 80)
@@ -2123,7 +1703,7 @@ def main():
     print(f"  • enable_hubspot_connector          = false (Stage 0 safety)")
     print("=" * 80)
 
-    updated_tfvars = parse_tfvars(tfvars_path) or {}
+    updated_tfvars = _prism_config.read_config(tfvars_path, workdir=workdir) or {}
     audit_data = audit_inputs(updated_tfvars, chosen_connectors, workdir=workdir)
     print_human_audit(stage, chosen_connectors, audit_data)
     sys.exit(0)

@@ -38,6 +38,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+import scripts._prism_config as prism_config_module
 import scripts.allocate_licenses as alloc_module
 import scripts.configure as configure_module
 import scripts.deploy_marketing_assets as deploy_marketing_module
@@ -771,7 +772,7 @@ class TestStatusPhaseDetection(unittest.TestCase):
             }
         }
         tfvars_path = self._create_tfvars(raw_tfvars)
-        parsed = status_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(tfvars_path)
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.get("jira_auth_type"), "OAUTH")
         cfg = parsed.get("jira_config", {})
@@ -1015,7 +1016,7 @@ class TestStatusPhaseDetection(unittest.TestCase):
             }
         }
         tfvars_path = self._create_tfvars(raw_tfvars)
-        parsed = status_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(tfvars_path)
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.get("confluence_auth_type"), "OAUTH")
         cfg = parsed.get("confluence_config", {})
@@ -1167,7 +1168,7 @@ class TestStatusPhaseDetection(unittest.TestCase):
             }
         }
         tfvars_path = self._create_tfvars(raw_tfvars)
-        parsed = status_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(tfvars_path)
         self.assertIsNotNone(parsed)
         self.assertIs(parsed.get("enable_people_directory_connector"), True)
         cfg = parsed.get("people_directory_config", {})
@@ -1359,7 +1360,7 @@ class TestStatusPhaseDetection(unittest.TestCase):
             }
         }
         tfvars_path = self._create_tfvars(raw_tfvars)
-        parsed = status_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(tfvars_path)
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.get("slack_auth_type"), "OAUTH")
         cfg = parsed.get("slack_config", {})
@@ -1544,7 +1545,7 @@ class TestStatusPhaseDetection(unittest.TestCase):
             }
         }
         tfvars_path = self._create_tfvars(raw_tfvars)
-        parsed = status_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(tfvars_path)
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.get("hubspot_auth_type"), "SERVICE_KEY")
         cfg = parsed.get("hubspot_config", {})
@@ -2272,8 +2273,8 @@ class TestConfigureCLI(unittest.TestCase):
         proc = self._run_configure(["--workdir", self.temp_dir.name, "--apply-json", payload])
         self.assertEqual(proc.returncode, 0)
 
-        tfvars_path = os.path.join(self.temp_dir.name, "terraform.tfvars")
-        parsed = configure_module.parse_tfvars(tfvars_path)
+        tfvars_path = prism_config_module.resolve_config_path(self.temp_dir.name)
+        parsed = prism_config_module.read_config(tfvars_path)
         self.assertEqual(parsed.get("planned_connectors"), ["workspace", "jira"])
         self.assertEqual(parsed.get("customer_id"), "custcorp")
         self.assertEqual(parsed.get("company_domain"), "custcorp.com")
@@ -2284,8 +2285,12 @@ class TestConfigureCLI(unittest.TestCase):
 
         with open(tfvars_path, "r", encoding="utf-8") as f:
             content = f.read()
-        customer_matches = re.findall(r'^\s*customer_id\s*=', content, re.MULTILINE)
-        self.assertEqual(len(customer_matches), 1, "Duplicate customer_id entries generated in terraform.tfvars")
+        if tfvars_path.endswith(".json"):
+            self.assertEqual(content.count('"customer_id"'), 1, "Duplicate customer_id entries generated in terraform.tfvars.json")
+            self.assertEqual(json.loads(content).get("customer_id"), "custcorp")
+        else:
+            customer_matches = re.findall(r'^\s*customer_id\s*=', content, re.MULTILINE)
+            self.assertEqual(len(customer_matches), 1, "Duplicate customer_id entries generated in terraform.tfvars")
 
     def test_configure_apply_json_malformed_json_exits_1(self):
         """configure.py --apply-json with malformed JSON exits code 1."""
@@ -2311,8 +2316,7 @@ class TestConfigureCLI(unittest.TestCase):
             "--set", "company_domain=mycorp.com"
         ])
         self.assertEqual(proc.returncode, 0)
-        tfvars_path = os.path.join(self.temp_dir.name, "terraform.tfvars")
-        parsed = configure_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(workdir=self.temp_dir.name)
         self.assertEqual(parsed.get("planned_connectors"), ["workspace", "jira", "hubspot"])
         self.assertEqual(parsed.get("customer_id"), "mycorp")
         self.assertEqual(parsed.get("company_domain"), "mycorp.com")
@@ -2331,8 +2335,7 @@ class TestConfigureCLI(unittest.TestCase):
         proc = self._run_configure(["--workdir", self.temp_dir.name, "--apply-json", payload])
         self.assertEqual(proc.returncode, 0)
 
-        tfvars_path = os.path.join(self.temp_dir.name, "terraform.tfvars")
-        parsed = configure_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(workdir=self.temp_dir.name)
         self.assertEqual(parsed.get("planned_connectors"), ["workspace", "jira", "confluence", "slack", "people_directory", "hubspot"])
         self.assertFalse(parsed.get("enable_connectors"))
         self.assertFalse(parsed.get("enable_jira_connector"))
@@ -2385,8 +2388,7 @@ class TestConfigureCLI(unittest.TestCase):
         proc = self._run_configure(["--workdir", self.temp_dir.name, "--enable-connectors"])
         self.assertEqual(proc.returncode, 0)
 
-        tfvars_path = os.path.join(self.temp_dir.name, "terraform.tfvars")
-        parsed = configure_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(workdir=self.temp_dir.name)
         self.assertTrue(parsed.get("enable_connectors"))
         self.assertTrue(parsed.get("enable_jira_connector"))
         self.assertTrue(parsed.get("enable_slack_connector"))
@@ -2434,8 +2436,7 @@ class TestConfigureInteractive(unittest.TestCase):
         self.assertIn("[1] Google Workspace", proc.stdout)
         self.assertIn("[2] Jira Cloud", proc.stdout)
 
-        tfvars_path = os.path.join(self.temp_dir.name, "terraform.tfvars")
-        parsed = configure_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(workdir=self.temp_dir.name)
         self.assertEqual(parsed.get("planned_connectors"), ["workspace", "jira"])
         self.assertFalse(parsed.get("enable_connectors"))
 
@@ -2448,8 +2449,7 @@ class TestConfigureInteractive(unittest.TestCase):
         self.assertIn("https://docs.cloud.google.com/gemini/enterprise/docs/", proc.stdout)
         self.assertIn("https://developer.atlassian.com/console/myapps/", proc.stdout)
 
-        tfvars_path = os.path.join(self.temp_dir.name, "terraform.tfvars")
-        parsed = configure_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(workdir=self.temp_dir.name)
         self.assertEqual(parsed.get("planned_connectors"), ["workspace"])
 
     def test_mode_b_accepts_default_on_empty_newline(self):
@@ -2457,8 +2457,7 @@ class TestConfigureInteractive(unittest.TestCase):
         proc = self._run_configure_piped("\n")
         self.assertEqual(proc.returncode, 0)
 
-        tfvars_path = os.path.join(self.temp_dir.name, "terraform.tfvars")
-        parsed = configure_module.parse_tfvars(tfvars_path)
+        parsed = prism_config_module.read_config(workdir=self.temp_dir.name)
         self.assertEqual(parsed.get("planned_connectors"), ["workspace"])
 
     def test_print_boxed_help_output(self):
@@ -2974,7 +2973,7 @@ class TestGeapGovernanceFoundation(unittest.TestCase):
 
         proc_ok = subprocess.run(cmd_base + ["--governance-mode", "foundation"], capture_output=True, text=True)
         self.assertEqual(proc_ok.returncode, 0)
-        parsed = configure_module.parse_tfvars(os.path.join(self.temp_dir.name, "terraform.tfvars"))
+        parsed = prism_config_module.read_config(workdir=self.temp_dir.name)
         self.assertEqual(parsed.get("geap_governance_mode"), "foundation")
 
         proc_bad = subprocess.run(cmd_base + ["--governance-mode", "option3_invalid"], capture_output=True, text=True)
@@ -2988,7 +2987,7 @@ class TestGeapGovernanceFoundation(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertIn("Optional GEAP Agent Governance", proc.stdout)
 
-        parsed = configure_module.parse_tfvars(os.path.join(self.temp_dir.name, "terraform.tfvars"))
+        parsed = prism_config_module.read_config(workdir=self.temp_dir.name)
         self.assertEqual(parsed.get("planned_connectors"), ["workspace"])
         self.assertEqual(parsed.get("geap_governance_mode"), "foundation")
 
@@ -3143,18 +3142,17 @@ class TestWorkspaceActionsConfig(unittest.TestCase):
                     'enable_jira_connector = false\n'
                 )
 
-            for mod in (status_module, configure_module):
-                parsed = mod.parse_tfvars(tfvars_path)
-                self.assertEqual(parsed.get("customer_id"), "testcust")
-                self.assertTrue(parsed.get("enable_connectors"))
-                self.assertFalse(parsed.get("enable_jira_connector"))
-                wcfg = parsed.get("workspace_actions_config", {})
-                self.assertFalse(wcfg.get("google_mail", {}).get("enable_actions"))
-                self.assertEqual(wcfg.get("google_calendar", {}).get("collection_id"), "calendar-actions-collection")
-                self.assertTrue(wcfg.get("google_calendar", {}).get("enable_actions"))
-                self.assertEqual(wcfg.get("google_calendar", {}).get("enabled_actions"), ["create_calendar_event", "update_calendar_event"])
-                extra_ds = parsed.get("extra_data_store_ids", {})
-                self.assertEqual(extra_ds.get("non-prod"), ["ds-demo-bq", "ds-demo-gcs"])
+            parsed = prism_config_module.read_config(tfvars_path)
+            self.assertEqual(parsed.get("customer_id"), "testcust")
+            self.assertTrue(parsed.get("enable_connectors"))
+            self.assertFalse(parsed.get("enable_jira_connector"))
+            wcfg = parsed.get("workspace_actions_config", {})
+            self.assertFalse(wcfg.get("google_mail", {}).get("enable_actions"))
+            self.assertEqual(wcfg.get("google_calendar", {}).get("collection_id"), "calendar-actions-collection")
+            self.assertTrue(wcfg.get("google_calendar", {}).get("enable_actions"))
+            self.assertEqual(wcfg.get("google_calendar", {}).get("enabled_actions"), ["create_calendar_event", "update_calendar_event"])
+            extra_ds = parsed.get("extra_data_store_ids", {})
+            self.assertEqual(extra_ds.get("non-prod"), ["ds-demo-bq", "ds-demo-gcs"])
 
     @patch("scripts.verify.make_request")
     def test_verify_workspace_connector_actions_diagnostics(self, mock_make_request):
@@ -3537,25 +3535,25 @@ class TestAdminFeatureProfile(unittest.TestCase):
         self.assertEqual(opt_values, {"opinionated", "default"})
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            tfvars_path = os.path.join(tmpdir, "terraform.tfvars")
-            configure_module.update_tfvars(
+            tfvars_path = os.path.join(tmpdir, "terraform.tfvars.json")
+            prism_config_module.save_config_updates(
                 tfvars_path,
                 {"planned_connectors": ["workspace"], "admin_feature_profile": "default"},
                 stage=0,
                 allow_enable=False,
                 workdir=tmpdir,
             )
-            parsed = configure_module.parse_tfvars(tfvars_path)
+            parsed = prism_config_module.read_config(tfvars_path)
             self.assertEqual(parsed.get("admin_feature_profile"), "default")
 
-            configure_module.update_tfvars(
+            prism_config_module.save_config_updates(
                 tfvars_path,
                 {"admin_feature_profile": "opinionated"},
                 stage=0,
                 allow_enable=False,
                 workdir=tmpdir,
             )
-            parsed = configure_module.parse_tfvars(tfvars_path)
+            parsed = prism_config_module.read_config(tfvars_path)
             self.assertEqual(parsed.get("admin_feature_profile"), "opinionated")
 
 
@@ -3606,7 +3604,7 @@ class TestEngineAssistantTierAndWebGrounding(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
-            parsed = configure_module.parse_tfvars(os.path.join(tmpdir, "terraform.tfvars"))
+            parsed = prism_config_module.read_config(workdir=tmpdir)
             self.assertEqual(parsed.get("assistant_web_grounding_type"), "WEB_GROUNDING_TYPE_ENTERPRISE_WEB_SEARCH")
 
             proc_set = subprocess.run(
@@ -3615,7 +3613,7 @@ class TestEngineAssistantTierAndWebGrounding(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc_set.returncode, 0, proc_set.stderr)
-            parsed2 = configure_module.parse_tfvars(os.path.join(tmpdir, "terraform.tfvars"))
+            parsed2 = prism_config_module.read_config(workdir=tmpdir)
             self.assertEqual(parsed2.get("assistant_web_grounding_type"), "WEB_GROUNDING_TYPE_DISABLED")
 
             proc_bad = subprocess.run(
@@ -4154,7 +4152,7 @@ class TestRelease2SecretHygiene(unittest.TestCase):
             self.assertTrue(creds.has_connector_credentials(legacy_dir, "jira"))
 
     def test_credential_files_mode_0600_under_umask_000(self):
-        """Credential files written by credentials.py and configure.py:update_tfvars must be mode 0600 even under umask 000."""
+        """Credential files written by credentials.py and _prism_config.py:save_config_updates must be mode 0600 even under umask 000."""
         with tempfile.TemporaryDirectory() as tmpdir:
             creds_dir = os.path.join(tmpdir, "creds_direct")
             tfvars_dir = os.path.join(tmpdir, "via_configure")
@@ -4166,20 +4164,20 @@ class TestRelease2SecretHygiene(unittest.TestCase):
                 f"sys.path.insert(0, {REPO_ROOT!r})\n"
                 "os.umask(0)\n"
                 "import scripts.credentials as creds\n"
-                "import scripts.configure as cfg\n"
+                "import scripts._prism_config as cfg\n"
                 f"creds_dir = {creds_dir!r}\n"
                 f"tfvars_dir = {tfvars_dir!r}\n"
                 "for conn in ('workspace', 'jira', 'confluence', 'slack', 'hubspot'):\n"
                 "    creds.write_connector_credentials(creds_dir, conn, {'client_secret': f'{conn}-secret'})\n"
-                "tfvars_path = os.path.join(tfvars_dir, 'terraform.tfvars')\n"
-                "cfg.update_tfvars(tfvars_path, {\n"
+                "tfvars_path = os.path.join(tfvars_dir, 'terraform.tfvars.json')\n"
+                "cfg.save_config_updates(tfvars_path, {\n"
                 "    'customer_id': 'testcust',\n"
                 "    'jira_auth': {'client_id': 'jid', 'client_secret': 'jira-super-secret'},\n"
                 "    'hubspot_auth': {'oauth_access_token': 'hs-super-secret'},\n"
                 "    'workspace_oauth': {'client_id': 'wid', 'client_secret': 'ws-super-secret'},\n"
                 "    'confluence_auth': {'api_token': 'conf-super-secret'},\n"
                 "    'slack_auth': {'bot_token': 'slack-super-secret'},\n"
-                "})\n"
+                "}, workdir=tfvars_dir)\n"
             )
             proc = subprocess.run(
                 [sys.executable, "-c", child_script],
@@ -4200,14 +4198,14 @@ class TestRelease2SecretHygiene(unittest.TestCase):
                 self.assertEqual(mode, 0o600, f"{direct_path} mode was {oct(mode)}, expected 0o600")
 
                 cfg_path = os.path.join(tfvars_dir, f".env.{conn}")
-                self.assertTrue(os.path.isfile(cfg_path), f"Missing {cfg_path} from update_tfvars")
+                self.assertTrue(os.path.isfile(cfg_path), f"Missing {cfg_path} from save_config_updates")
                 cfg_mode = os.stat(cfg_path).st_mode & 0o777
                 self.assertEqual(cfg_mode, 0o600, f"{cfg_path} mode was {oct(cfg_mode)}, expected 0o600")
 
-            with open(os.path.join(tfvars_dir, "terraform.tfvars"), "r", encoding="utf-8") as f:
+            with open(os.path.join(tfvars_dir, "terraform.tfvars.json"), "r", encoding="utf-8") as f:
                 tfvars_text = f.read()
             for leaked in ("jira-super-secret", "hs-super-secret", "ws-super-secret", "conf-super-secret", "slack-super-secret"):
-                self.assertNotIn(leaked, tfvars_text, f"Secret '{leaked}' must not be written to terraform.tfvars")
+                self.assertNotIn(leaked, tfvars_text, f"Secret '{leaked}' must not be written to terraform.tfvars.json")
 
     def test_make_plan_connectors_loads_all_five_credentials_without_shell_sourcing(self):
         """make plan-connectors must pass all 5 TF_VAR_* credentials byte-identically to terraform without shell execution."""
@@ -6071,7 +6069,7 @@ class TestRelease4Stage34LoopClosure(unittest.TestCase):
                 self.assertIn('customer_id = "acmecorp"', tfvars_content)
                 self.assertIn("license_config_names", tfvars_content)
                 self.assertIn(expected_cfg_name, tfvars_content)
-                parsed = status_module.parse_tfvars(tfvars_path)
+                parsed = prism_config_module.read_config(tfvars_path)
                 self.assertEqual(
                     parsed.get("license_config_names", {}).get("non-prod"),
                     expected_cfg_name,
@@ -6124,7 +6122,7 @@ class TestRelease4Stage34LoopClosure(unittest.TestCase):
                     text=True,
                     timeout=15,
                 )
-                updated = status_module.parse_tfvars(tfvars_path) or {}
+                updated = prism_config_module.read_config(tfvars_path) or {}
                 return proc, updated
 
         # Missing workspace_admin_email -> exit 1 naming workspace_admin_email
@@ -6258,6 +6256,350 @@ class TestRelease4Stage34LoopClosure(unittest.TestCase):
             dwd_region,
             "Dynamic DWD scope derivation in main.tf must account for enable_people_directory_connector",
         )
+
+
+class TestRelease5OneConfigSource(unittest.TestCase):
+    """Independent-oracle tests for Release 5 (v2.0.0 One config source)."""
+
+    @staticmethod
+    def _clean_env():
+        env = os.environ.copy()
+        for key in list(env.keys()):
+            if key.startswith("TF_VAR_") or key in (
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "CLOUDSDK_AUTH_ACCESS_TOKEN",
+            ):
+                env.pop(key, None)
+        return env
+
+    def test_hcl_importer_handles_hash_in_strings_and_nested_braces_vs_terraform_console(self):
+        """Legacy HCL import preserves # and // inside strings and nested braces, matching terraform console exactly."""
+        terraform_bin = shutil.which("terraform")
+        self.assertIsNotNone(terraform_bin, "terraform binary must be available on PATH for oracle verification")
+
+        legacy_hcl = (
+            '// Leading double-slash comment\n'
+            '# Leading hash comment\n'
+            '/* Block comment\n'
+            '   spanning multiple lines */\n'
+            'customer_id = "testcust" # trailing hash comment\n'
+            'customer_name = "Test Corp" // trailing slash comment\n'
+            'company_domain = "test.example.com"\n'
+            'workspace_customer_id = "C01234567"\n'
+            'billing_account = "012345-6789AB-CDEF01"\n'
+            'folder_id = null\n'
+            'environments = ["non-prod", "prod"]\n'
+            'planned_connectors = ["workspace", "jira"]\n'
+            'enable_connectors = false\n'
+            'assistant_instructions = "Use #engineering and //docs"\n'
+            'seat_allocations = {\n'
+            '  "non-prod" = 25\n'
+            '  "prod" = 100\n'
+            '}\n'
+            'workspace_oauth = {\n'
+            '  client_id     = "id#1"\n'
+            '  client_secret = "sec//2"\n'
+            '}\n'
+            'jira_config = {\n'
+            '  instance_uri = "https://test.atlassian.net" // inline comment\n'
+            '  enable_actions = true\n'
+            '  entities = ["project", "issue"]\n'
+            '  extra_params = {\n'
+            '    nested = "val",\n'
+            '    flag = "true"\n'
+            '  }\n'
+            '}\n'
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shutil.copy(
+                os.path.join(REPO_ROOT, "variables.tf"),
+                os.path.join(tmpdir, "variables.tf"),
+            )
+            hcl_path = os.path.join(tmpdir, "terraform.tfvars")
+            json_path = os.path.join(tmpdir, "terraform.tfvars.json")
+            with open(hcl_path, "w", encoding="utf-8") as f:
+                f.write(legacy_hcl)
+
+            imported = prism_config_module.import_hcl_to_json(
+                hcl_path, json_path=json_path, backup=True
+            )
+
+            # Backup file must be preserved verbatim
+            bak_path = f"{hcl_path}.bak"
+            self.assertTrue(os.path.isfile(bak_path), f"Expected backup file at {bak_path}")
+            with open(bak_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), legacy_hcl)
+
+            # Imported JSON file must exist and match returned dict
+            self.assertTrue(os.path.isfile(json_path), f"Expected imported JSON at {json_path}")
+            with open(json_path, "r", encoding="utf-8") as f:
+                on_disk = json.load(f)
+            self.assertEqual(imported, on_disk)
+
+            # Direct value assertions on tricky HCL constructs
+            self.assertEqual(imported["assistant_instructions"], "Use #engineering and //docs")
+            self.assertEqual(
+                imported["jira_config"]["extra_params"],
+                {"nested": "val", "flag": "true"},
+            )
+            self.assertIs(imported["jira_config"]["enable_actions"], True)
+            self.assertEqual(imported["jira_config"]["entities"], ["project", "issue"])
+            self.assertEqual(imported["seat_allocations"], {"non-prod": 25, "prod": 100})
+            self.assertEqual(
+                imported["workspace_oauth"],
+                {"client_id": "id#1", "client_secret": "sec//2"},
+            )
+            self.assertIsNone(imported["folder_id"])
+
+            # Independent oracle: terraform console with ONLY variables.tf + var-file
+            console_expr = (
+                "jsonencode({"
+                "customer_id = var.customer_id, "
+                "customer_name = var.customer_name, "
+                "company_domain = var.company_domain, "
+                "workspace_customer_id = var.workspace_customer_id, "
+                "billing_account = var.billing_account, "
+                "folder_id = var.folder_id, "
+                "environments = var.environments, "
+                "planned_connectors = var.planned_connectors, "
+                "enable_connectors = var.enable_connectors, "
+                "assistant_instructions = var.assistant_instructions, "
+                "seat_allocations = var.seat_allocations, "
+                "workspace_oauth = nonsensitive(var.workspace_oauth), "
+                "jira_config = var.jira_config"
+                "})\n"
+            )
+
+            def _eval_with_terraform_console(var_file_name):
+                proc = subprocess.run(
+                    [terraform_bin, "console", f"-var-file={var_file_name}"],
+                    cwd=tmpdir,
+                    env=self._clean_env(),
+                    input=console_expr,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"terraform console failed for {var_file_name}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+                return json.loads(json.loads(proc.stdout.strip()))
+
+            tf_hcl = _eval_with_terraform_console("terraform.tfvars")
+            tf_json = _eval_with_terraform_console("terraform.tfvars.json")
+
+            self.assertEqual(
+                tf_hcl,
+                tf_json,
+                "Terraform evaluation of imported terraform.tfvars.json must match legacy HCL terraform.tfvars exactly",
+            )
+            for key in (
+                "customer_id",
+                "customer_name",
+                "company_domain",
+                "workspace_customer_id",
+                "billing_account",
+                "folder_id",
+                "environments",
+                "planned_connectors",
+                "enable_connectors",
+                "assistant_instructions",
+                "seat_allocations",
+                "workspace_oauth",
+            ):
+                self.assertEqual(imported[key], tf_hcl[key], f"Mismatch on variable '{key}'")
+            for subkey, subval in imported["jira_config"].items():
+                self.assertEqual(
+                    subval,
+                    tf_hcl["jira_config"][subkey],
+                    f"Mismatch on jira_config.{subkey}",
+                )
+
+    def test_atomic_write_preserves_previous_file_on_mid_write_failure(self):
+        """Atomic write must leave previous terraform.tfvars.json byte-for-byte intact and leak no temp files on failure."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            json_path = os.path.join(tmpdir, "terraform.tfvars.json")
+            initial = {
+                "customer_id": "intactcorp",
+                "assistant_instructions": "Keep #intact",
+                "enable_connectors": False,
+            }
+            prism_config_module.write_json_atomic(json_path, initial)
+            with open(json_path, "rb") as f:
+                original_bytes = f.read()
+
+            # Case 1: Crash during os.write before os.replace
+            with patch("os.write", side_effect=OSError("simulated mid-write disk full")):
+                with self.assertRaises(OSError):
+                    prism_config_module.write_json_atomic(json_path, {"customer_id": "corrupted"})
+            with open(json_path, "rb") as f:
+                self.assertEqual(f.read(), original_bytes)
+            self.assertEqual(os.listdir(tmpdir), ["terraform.tfvars.json"])
+
+            # Case 2: Crash during os.replace
+            with patch("os.replace", side_effect=OSError("simulated crash before rename")):
+                with self.assertRaises(OSError):
+                    prism_config_module.write_json_atomic(json_path, {"customer_id": "corrupted"})
+            with open(json_path, "rb") as f:
+                self.assertEqual(f.read(), original_bytes)
+            self.assertEqual(os.listdir(tmpdir), ["terraform.tfvars.json"])
+
+            # Case 3: Unserialisable payload
+            with self.assertRaises(TypeError):
+                prism_config_module.write_json_atomic(json_path, {"bad": object()})
+            with open(json_path, "rb") as f:
+                self.assertEqual(f.read(), original_bytes)
+            self.assertEqual(os.listdir(tmpdir), ["terraform.tfvars.json"])
+
+    def test_no_duplicate_regex_parsers_or_determine_stage_remain(self):
+        """No script under scripts/*.py (excluding test_red.py) may retain duplicated regex tfvars parsers or determine_stage."""
+        scripts_dir = os.path.join(REPO_ROOT, "scripts")
+        forbidden_tokens = [
+            "_parse_flat_map",
+            "_extract_balanced_blocks",
+            "def parse_tfvars",
+            "def update_tfvars",
+            "def determine_stage",
+            "re.sub(r'#.*$'",
+        ]
+        violations = []
+        for fname in sorted(os.listdir(scripts_dir)):
+            if not fname.endswith(".py") or fname == "test_red.py":
+                continue
+            fpath = os.path.join(scripts_dir, fname)
+            with open(fpath, "r", encoding="utf-8") as f:
+                for lineno, line in enumerate(f, start=1):
+                    for token in forbidden_tokens:
+                        if token in line:
+                            violations.append(f"scripts/{fname}:{lineno}: found forbidden '{token}'")
+        self.assertEqual(
+            violations,
+            [],
+            "Forbidden duplicate parser / stage definitions remain:\n" + "\n".join(violations),
+        )
+
+    def test_tfvars_json_is_gitignored(self):
+        """terraform.tfvars.json (and *.tfvars.json) must be matched by git check-ignore."""
+        for candidate in ("terraform.tfvars.json", "custom.tfvars.json"):
+            proc = subprocess.run(
+                ["git", "check-ignore", candidate],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Expected git check-ignore {candidate} to exit 0, got {proc.returncode} (stderr={proc.stderr})",
+            )
+
+    def test_configure_and_status_agree_on_stage_with_tfvars_json(self):
+        """With subscription_id + license_config_id set and license_config_names missing in terraform.tfvars.json, both status.py and configure.py report Stage 4."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            json_path = os.path.join(tmpdir, "terraform.tfvars.json")
+            state_path = os.path.join(tmpdir, "terraform.tfstate")
+
+            config_data = {
+                "customer_id": "stagecorp",
+                "customer_name": "Stage Corp",
+                "company_domain": "stagecorp.com",
+                "workspace_customer_id": "C09999999",
+                "billing_account": "012345-6789AB-CDEF01",
+                "environments": ["non-prod"],
+                "planned_connectors": ["workspace"],
+                "enable_connectors": True,
+                "subscription_id": "sub-1234567890",
+                "license_config_id": "lic-1234567890",
+            }
+            prism_config_module.write_json_atomic(json_path, config_data)
+
+            state_data = {
+                "version": 4,
+                "resources": [],
+                "outputs": {
+                    "project_ids": {"value": {"non-prod": "stagecorp-non-prod"}},
+                    "search_engine_names": {
+                        "value": {
+                            "non-prod": "projects/123456789/locations/global/collections/default_collection/engines/stagecorp-engine"
+                        }
+                    },
+                    "assistant_names": {
+                        "value": {
+                            "non-prod": "projects/123456789/locations/global/collections/default_collection/engines/stagecorp-engine/assistants/default_assistant"
+                        }
+                    },
+                    "data_connector_names": {
+                        "value": {
+                            "non-prod-google_mail": "projects/123456789/locations/global/collections/mail-col/dataConnector",
+                            "non-prod-google_calendar": "projects/123456789/locations/global/collections/cal-col/dataConnector",
+                            "non-prod-google_drive": "projects/123456789/locations/global/collections/drive-col/dataConnector",
+                            "non-prod-google_chat": "projects/123456789/locations/global/collections/chat-col/dataConnector",
+                        }
+                    },
+                },
+            }
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(state_data, f)
+
+            status_proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "status.py"),
+                    "--json",
+                    "--workdir",
+                    tmpdir,
+                    "--skip-auth-check",
+                    "--skip-tools-check",
+                ],
+                cwd=tmpdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                status_proc.returncode,
+                0,
+                f"status.py --json failed:\nSTDOUT:\n{status_proc.stdout}\nSTDERR:\n{status_proc.stderr}",
+            )
+            status_out = json.loads(status_proc.stdout)
+
+            cfg_proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "scripts", "configure.py"),
+                    "--check",
+                    "--json",
+                    "--workdir",
+                    tmpdir,
+                ],
+                cwd=tmpdir,
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                cfg_proc.returncode,
+                0,
+                f"configure.py --check --json failed:\nSTDOUT:\n{cfg_proc.stdout}\nSTDERR:\n{cfg_proc.stderr}",
+            )
+            cfg_out = json.loads(cfg_proc.stdout)
+
+            self.assertEqual(
+                status_out.get("phase"),
+                4,
+                f"Expected status.py to report phase 4, got: {status_out}",
+            )
+            self.assertEqual(
+                cfg_out.get("stage"),
+                4,
+                f"Expected configure.py --check --json to report stage 4 (not 5), got: {cfg_out}",
+            )
 
 
 if __name__ == "__main__":

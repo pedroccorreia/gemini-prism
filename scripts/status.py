@@ -13,14 +13,14 @@ Exit Code Contract:
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 
 try:
-    from scripts import credentials
+    from scripts import _prism_config, credentials
 except ImportError:
+    import _prism_config
     import credentials
 
 
@@ -41,129 +41,6 @@ PLACEHOLDER_STRINGS = {
     "0x1xxx-xxxxxx-xxxxxx",
     "00000000-0000-0000-0000-000000000000",
 }
-
-
-def _parse_flat_map(raw_map):
-    """Parse a flat HCL map body into a Python dict."""
-    inner = {}
-    for mk, raw_items in re.findall(r'"?([a-zA-Z0-9_-]+)"?\s*=\s*\[(.*?)\]', raw_map, re.DOTALL):
-        inner[mk] = re.findall(r'["\']([^"\']*)["\']', raw_items)
-    raw_map_clean = re.sub(r'"?([a-zA-Z0-9_-]+)"?\s*=\s*\[.*?\]', '', raw_map, flags=re.DOTALL)
-    for mk, mv in re.findall(r'"?([a-zA-Z0-9_-]+)"?\s*=\s*"([^"]*)"', raw_map_clean):
-        if mk not in inner:
-            inner[mk] = mv
-    for mk, mv in re.findall(r'"?([a-zA-Z0-9_-]+)"?\s*=\s*([a-zA-Z0-9_./:-]+)\b', raw_map_clean):
-        if mk not in inner:
-            if mv.lower() == "true":
-                inner[mk] = True
-            elif mv.lower() == "false":
-                inner[mk] = False
-            elif mv.lower() == "null":
-                inner[mk] = None
-            elif mv.isdigit():
-                inner[mk] = int(mv)
-            else:
-                inner[mk] = mv
-    return inner
-
-
-def _extract_balanced_blocks(text):
-    """Extract top-level `key = { ... }` blocks using balanced brace counting."""
-    blocks = []
-    spans = []
-    pattern = re.compile(r'^[ \t]*([a-zA-Z0-9_-]+)[ \t]*=[ \t]*\{', re.MULTILINE)
-    pos = 0
-    while pos < len(text):
-        m = pattern.search(text, pos)
-        if not m:
-            break
-        key = m.group(1)
-        brace_start = m.end() - 1
-        depth = 0
-        i = brace_start
-        in_str = False
-        while i < len(text):
-            ch = text[i]
-            if ch == '"' and (i == 0 or text[i - 1] != '\\'):
-                in_str = not in_str
-            elif not in_str:
-                if ch == '{':
-                    depth += 1
-                elif ch == '}':
-                    depth -= 1
-                    if depth == 0:
-                        break
-            i += 1
-        if depth == 0 and i < len(text):
-            blocks.append((key, text[brace_start + 1:i]))
-            spans.append((m.start(), i + 1))
-            pos = i + 1
-        else:
-            pos = m.end()
-
-    # Build text without the extracted blocks
-    if not spans:
-        return blocks, text
-    parts = []
-    last = 0
-    for s, e in spans:
-        parts.append(text[last:s])
-        last = e
-    parts.append(text[last:])
-    return blocks, "".join(parts)
-
-
-def parse_tfvars(tfvars_path):
-    """
-    Lightweight, robust parser for terraform.tfvars without external dependencies.
-    Extracts string, boolean, list, and map (including nested map-of-objects) values.
-    """
-    if not os.path.exists(tfvars_path):
-        return None
-
-    data = {}
-    with open(tfvars_path, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    # Remove single-line comments (# or //)
-    lines = []
-    for line in content.splitlines():
-        line = re.sub(r'(?<!:)\/\/.*$', '', line)
-        line = re.sub(r'#.*$', '', line)
-        lines.append(line)
-    clean_text = "\n".join(lines)
-
-    # Extract top-level maps using balanced brace matching
-    map_blocks, text_without_maps = _extract_balanced_blocks(clean_text)
-    for k, raw_map in map_blocks:
-        # Strip inline empty maps (e.g. extra_params = {}) before checking for nested sub-maps
-        raw_map_no_empty = re.sub(r'([a-zA-Z0-9_-]+)\s*=\s*\{\s*\}', '', raw_map)
-        sub_blocks, remainder = _extract_balanced_blocks(raw_map_no_empty)
-        if sub_blocks:
-            nested = _parse_flat_map(remainder)
-            for sk, sraw in sub_blocks:
-                nested[sk] = _parse_flat_map(sraw)
-            data[k] = nested
-        else:
-            data[k] = _parse_flat_map(raw_map_no_empty)
-
-    # Match simple key = "value"
-    str_matches = re.findall(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*"([^"]*)"', text_without_maps, re.MULTILINE)
-    for k, v in str_matches:
-        data[k] = v
-
-    # Match booleans
-    bool_matches = re.findall(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*(true|false)\b', text_without_maps, re.MULTILINE)
-    for k, v in bool_matches:
-        data[k] = (v.lower() == "true")
-
-    # Match simple lists of strings: key = ["a", "b"]
-    list_matches = re.findall(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*\[(.*?)\]', text_without_maps, re.MULTILINE | re.DOTALL)
-    for k, raw_items in list_matches:
-        items = re.findall(r'"([^"]*)"', raw_items)
-        data[k] = items
-
-    return data
 
 
 def parse_state(state_path):
@@ -273,8 +150,8 @@ def determine_status(workdir, state_path=None, tfvars_path=None, skip_auth_check
         })
 
     # 3. Inputs / tfvars check
-    actual_tfvars_path = tfvars_path or os.path.join(workdir, "terraform.tfvars")
-    tfvars = parse_tfvars(actual_tfvars_path)
+    actual_tfvars_path = _prism_config.resolve_config_path(workdir, tfvars_path)
+    tfvars = _prism_config.read_config(actual_tfvars_path)
 
     if tfvars is None:
         return _enrich_stage0_interactive({
@@ -907,7 +784,7 @@ def print_human_table(status_data, workdir="."):
     blockers = status_data["blockers"]
     gov_mode = status_data.get("geap_governance_mode")
     if not gov_mode:
-        tfvars = parse_tfvars(os.path.join(workdir, "terraform.tfvars")) or {}
+        tfvars = _prism_config.read_config(workdir=workdir) or {}
         gov_mode = str(tfvars.get("geap_governance_mode", "none")).strip().lower() or "none"
     gov_display = "foundation (Enabled — Registry, Gateway, Model Armor & Topology APIs)" if gov_mode == "foundation" else "none (Skipped — Gemini Enterprise Only)"
 
@@ -935,7 +812,7 @@ def print_dwd_checklist():
     import urllib.request
     raw = subprocess.check_output(["terraform", "output", "-json", "dwd_checklist"], text=True)
     data = json.loads(raw)
-    tfvars = parse_tfvars(os.path.join(os.getcwd(), "terraform.tfvars")) or {}
+    tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
     quota_proj = tfvars.get("billing_project")
 
     tok = ""
@@ -995,7 +872,7 @@ def print_jira_checklist():
         data = json.loads(raw)
     except Exception:
         # Fallback to reading terraform.tfvars directly
-        tfvars = parse_tfvars(os.path.join(os.getcwd(), "terraform.tfvars")) or {}
+        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
         jira_cfg = tfvars.get("jira_config", {})
         envs = tfvars.get("environments", ["non-prod", "prod"])
         uri = jira_cfg.get("instance_uri", "")
@@ -1042,7 +919,7 @@ def print_confluence_checklist():
         data = json.loads(raw)
     except Exception:
         # Fallback to reading terraform.tfvars directly
-        tfvars = parse_tfvars(os.path.join(os.getcwd(), "terraform.tfvars")) or {}
+        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
         confluence_cfg = tfvars.get("confluence_config", {})
         jira_cfg = tfvars.get("jira_config", {})
         envs = tfvars.get("environments", ["non-prod", "prod"])
@@ -1089,7 +966,7 @@ def print_slack_checklist():
         data = json.loads(raw)
     except Exception:
         # Fallback to reading terraform.tfvars directly
-        tfvars = parse_tfvars(os.path.join(os.getcwd(), "terraform.tfvars")) or {}
+        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
         slack_cfg = tfvars.get("slack_config", {})
         envs = tfvars.get("environments", ["non-prod", "prod"])
         uri = slack_cfg.get("instance_uri", "")
@@ -1128,7 +1005,7 @@ def print_people_directory_checklist():
         raw = subprocess.check_output(["terraform", "output", "-json", "people_directory_checklist"], text=True, stderr=subprocess.DEVNULL)
         data = json.loads(raw)
     except Exception:
-        tfvars = parse_tfvars(os.path.join(os.getcwd(), "terraform.tfvars")) or {}
+        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
         people_cfg = tfvars.get("people_directory_config", {})
         envs = tfvars.get("environments", ["non-prod", "prod"])
         data = {
@@ -1157,7 +1034,7 @@ def print_hubspot_checklist():
     default_hubspot_actions = [
         "manage_crm_objects",
     ]
-    tfvars = parse_tfvars(os.path.join(os.getcwd(), "terraform.tfvars")) or {}
+    tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
     hubspot_cfg = tfvars.get("hubspot_config", {}) if isinstance(tfvars.get("hubspot_config"), dict) else {}
     enable_actions = bool(hubspot_cfg.get("enable_actions", False))
     base_modes = list(hubspot_cfg.get("connector_modes", ["FEDERATED"]))
@@ -1270,7 +1147,7 @@ def print_geap_checklist():
         raw = subprocess.check_output(["terraform", "output", "-json", "geap_governance_checklist"], text=True, stderr=subprocess.DEVNULL)
         data = json.loads(raw)
     except Exception:
-        tfvars = parse_tfvars(os.path.join(os.getcwd(), "terraform.tfvars")) or {}
+        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
         envs = tfvars.get("environments", ["non-prod", "prod"])
         gov_mode = str(tfvars.get("geap_governance_mode", "none")).strip().lower() or "none"
         org_id = str(tfvars.get("org_id") or "").strip()
@@ -1307,7 +1184,7 @@ def print_workspace_actions_checklist():
         raw = subprocess.check_output(["terraform", "output", "-json", "workspace_actions_checklist"], text=True, stderr=subprocess.DEVNULL)
         data = json.loads(raw)
     except Exception:
-        tfvars = parse_tfvars(os.path.join(os.getcwd(), "terraform.tfvars")) or {}
+        tfvars = _prism_config.read_config(workdir=os.getcwd()) or {}
         envs = tfvars.get("environments", ["non-prod", "prod"])
         cust_id = tfvars.get("customer_id", "customer")
         prefix = tfvars.get("project_id_prefix", "")
@@ -1386,8 +1263,8 @@ def main():
     )
 
     if "geap_governance_mode" not in status_data:
-        tfvars_f = args.tfvars_file or os.path.join(abs_workdir, "terraform.tfvars")
-        parsed_tfv = parse_tfvars(tfvars_f) or {}
+        tfvars_f = _prism_config.resolve_config_path(abs_workdir, args.tfvars_file)
+        parsed_tfv = _prism_config.read_config(tfvars_f) or {}
         gm = str(parsed_tfv.get("geap_governance_mode", "none")).strip().lower()
         status_data["geap_governance_mode"] = gm if gm in ("none", "foundation") else "none"
 

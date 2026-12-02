@@ -20,7 +20,7 @@ Execute `make status ARGS="--json"`. Act on `next_action`. Reference the matchin
   2. Modify `.tf` files to bypass guards or remove `deletion_policy = "PREVENT"`.
   3. Flip `enable_connectors = true` without explicit human confirmation.
   4. Use `--skip-preflight` or switch GCP identities/credentials.
-  5. Commit `terraform.tfvars`, `terraform.tfstate`, or `config/license_allocations.json`.
+  5. Commit `terraform.tfvars`, `terraform.tfvars.json`, `terraform.tfstate`, or `config/license_allocations.json`.
   6. Provision `DATA_INGESTION` connectors or use `jira_server` / `confluence_server` / `BASIC_AUTH` against Atlassian Cloud (`*.atlassian.net`).
   7. Use `admin.directory.customschema.readonly` in DWD scopes; the valid Admin SDK scope for custom user schemas is `https://www.googleapis.com/auth/admin.directory.userschema.readonly`.
   8. Enable Google internal allowlists, `GOOGLE_INTERNAL` fields, or `custom_mcp` workarounds against `*mcp.googleapis.com`.

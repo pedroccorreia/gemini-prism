@@ -8,12 +8,16 @@ Supports polling via --wait (e.g. 15m) and JSON output via --json.
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+
+try:
+    from scripts import _prism_config
+except ImportError:
+    import _prism_config
 
 
 GEAP_FOUNDATION_APIS = [
@@ -37,17 +41,18 @@ GEAP_FOUNDATION_APIS = [
 
 
 def detect_governance_mode(tfvars_path="terraform.tfvars"):
-    """Detect geap_governance_mode ('none' or 'foundation') from terraform.tfvars."""
-    if not os.path.exists(tfvars_path):
-        return "none"
+    """Detect geap_governance_mode ('none' or 'foundation') from terraform.tfvars.json or terraform.tfvars."""
+    resolved_path = tfvars_path
+    if not resolved_path:
+        resolved_path = _prism_config.resolve_config_path(".")
+    elif resolved_path == "terraform.tfvars" and not os.path.exists(resolved_path):
+        resolved_path = _prism_config.resolve_config_path(".")
     try:
-        with open(tfvars_path, "r", encoding="utf-8") as f:
-            for raw_line in f:
-                line = re.sub(r'#.*$', '', raw_line)
-                m = re.match(r'^\s*geap_governance_mode\s*=\s*"([^"]*)"', line)
-                if m:
-                    val = m.group(1).strip().lower()
-                    return val if val in ("none", "foundation") else "none"
+        data = _prism_config.read_config(resolved_path) or {}
+        raw = data.get("geap_governance_mode", "none")
+        if isinstance(raw, str):
+            val = raw.strip().lower()
+            return val if val in ("none", "foundation") else "none"
     except Exception:
         pass
     return "none"
@@ -517,7 +522,7 @@ def verify_project(project_id, location, token, expected_seats=None, silent=Fals
 def main():
     parser = argparse.ArgumentParser(description="Verify Gemini Enterprise provisioned components across environments.")
     parser.add_argument("--config-file", default="config/license_allocations.json", help="Path to license allocations configuration file.")
-    parser.add_argument("--tfvars-file", default="terraform.tfvars", help="Path to terraform.tfvars file for detecting governance mode.")
+    parser.add_argument("--tfvars-file", default=None, help="Path to terraform.tfvars.json or terraform.tfvars for detecting governance mode.")
     parser.add_argument("--governance-mode", choices=["none", "foundation"], help="Override GEAP governance mode check ('none' or 'foundation').")
     parser.add_argument("--project", help="Verify a single GCP project ID directly.")
     parser.add_argument("--location", default="global", help="Discovery Engine location (default: global).")

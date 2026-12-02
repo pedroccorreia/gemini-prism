@@ -19,6 +19,7 @@ Systematically verifies:
 14. Git branch contract and GitHub issue 05 specification & publication script contract.
 """
 
+import http.server
 import io
 import json
 import os
@@ -27,6 +28,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -4436,6 +4439,913 @@ class TestRelease2SecretHygiene(unittest.TestCase):
                 bad,
                 f"main.tf must not unwrap secret field '{field}' with nonsensitive(): {bad.group(0) if bad else ''}",
             )
+
+
+class TestRelease3HonestVerification(unittest.TestCase):
+    """Release 3 (v1.6.0) honest verification: wait polling, token refresh, HTTP timeouts, seat shortfall, connector collection paths, publish/sync failure propagation, and HubSpot auth_key parity."""
+
+    def _create_gcloud_stub(self, stub_dir, counter_file=None, token="dummy-token"):
+        gcloud_stub = os.path.join(stub_dir, "gcloud")
+        if counter_file:
+            script = (
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                f"counter_path = {counter_file!r}\n"
+                "n = 0\n"
+                "if os.path.exists(counter_path):\n"
+                "    try:\n"
+                "        with open(counter_path, 'r', encoding='utf-8') as f:\n"
+                "            n = int(f.read().strip() or '0')\n"
+                "    except Exception:\n"
+                "        n = 0\n"
+                "n += 1\n"
+                "with open(counter_path, 'w', encoding='utf-8') as f:\n"
+                "    f.write(str(n))\n"
+                "print(f'tok-{n}')\n"
+                "sys.exit(0)\n"
+            )
+        else:
+            script = (
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "{token}"\n'
+                "exit 0\n"
+            )
+        with open(gcloud_stub, "w", encoding="utf-8") as f:
+            f.write(script)
+        os.chmod(gcloud_stub, 0o755)
+        return gcloud_stub
+
+    def _clean_env(self, stub_dir, extra=None):
+        env = os.environ.copy()
+        env.pop("GOOGLE_OAUTH_ACCESS_TOKEN", None)
+        for k in list(env.keys()):
+            if k.startswith("TF_VAR_") or k.startswith("PRISM_"):
+                env.pop(k, None)
+        env["PATH"] = f"{stub_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        if extra:
+            env.update(extra)
+        return env
+
+    def _start_server(self, handler_cls):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        thread.start()
+        return server, f"http://127.0.0.1:{server.server_port}"
+
+    def _make_verify_handler(self, state_dict):
+        """Build a local Discovery Engine HTTP fake for verify.py tests."""
+
+        class _VerifyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send_json(self, code, payload):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                auth = self.headers.get("Authorization", "")
+                if path.endswith("/userStores/default_user_store"):
+                    self._send_json(
+                        200,
+                        {
+                            "enableLicenseAutoRegister": True,
+                            "enableExpiredLicenseAutoUpdate": True,
+                            "defaultLicenseConfig": "projects/123456789012/locations/global/licenseConfigs/lic-1",
+                        },
+                    )
+                elif path.endswith("/licenseConfigs"):
+                    seats = str(state_dict.get("seats", 10))
+                    self._send_json(
+                        200,
+                        {
+                            "licenseConfigs": [
+                                {
+                                    "name": "projects/123456789012/locations/global/licenseConfigs/lic-1",
+                                    "state": "STATE_ACTIVE",
+                                    "licenseCount": seats,
+                                }
+                            ]
+                        },
+                    )
+                elif path.endswith("/collections"):
+                    self._send_json(
+                        200,
+                        {
+                            "collections": [
+                                {
+                                    "name": "projects/test-proj/locations/global/collections/drive-collection"
+                                }
+                            ]
+                        },
+                    )
+                elif path.endswith("/dataConnector"):
+                    state_dict["connector_polls"] += 1
+                    state_dict["auth_headers"].append(auth)
+                    active_on = state_dict.get("active_on_poll")
+                    conn_state = (
+                        "ACTIVE"
+                        if (active_on is not None and state_dict["connector_polls"] >= active_on)
+                        else "INITIALIZING"
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "name": "projects/test-proj/locations/global/collections/drive-collection/dataConnector",
+                            "dataSource": "google_drive",
+                            "state": conn_state,
+                            "connectorModes": ["FEDERATED"],
+                        },
+                    )
+                elif path.endswith("/engines"):
+                    self._send_json(
+                        200,
+                        {
+                            "engines": [
+                                {
+                                    "name": "projects/123456789012/locations/global/collections/default_collection/engines/test-engine",
+                                    "displayName": "Test Engine",
+                                    "appType": "APP_TYPE_INTRANET",
+                                    "searchEngineConfig": {
+                                        "searchTier": "SEARCH_TIER_ENTERPRISE",
+                                        "requiredSubscriptionTier": "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT",
+                                    },
+                                    "dataStoreIds": ["drive-collection_google_drive"],
+                                }
+                            ]
+                        },
+                    )
+                elif path.endswith("/assistants/default_assistant"):
+                    self._send_json(
+                        200,
+                        {"webGroundingType": "WEB_GROUNDING_TYPE_GOOGLE_SEARCH"},
+                    )
+                elif path.endswith("/widgetConfigs/default_search_widget_config"):
+                    self._send_json(
+                        200,
+                        {"assistantSettings": {"googleSearchGroundingEnabled": True}},
+                    )
+                else:
+                    self._send_json(404, {"error": f"Unexpected GET {path}"})
+
+        return _VerifyHandler
+
+    def _make_marketing_handler(self, state_dict):
+        """Build a local Discovery Engine HTTP fake for deploy_marketing_assets.py tests."""
+
+        class _MarketingHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _read_body(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                return self.rfile.read(length) if length > 0 else b""
+
+            def _send_json(self, code, payload):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if path.endswith("/engines"):
+                    self._send_json(
+                        200,
+                        {
+                            "engines": [
+                                {
+                                    "name": "projects/123456789012/locations/global/collections/default_collection/engines/test-engine",
+                                    "displayName": "Test Engine",
+                                    "dataStoreIds": [
+                                        "drive-collection_google_drive",
+                                        "confluence-federated-collection_page",
+                                    ],
+                                }
+                            ]
+                        },
+                    )
+                elif path.endswith("/collections"):
+                    self._send_json(
+                        200,
+                        {
+                            "collections": [
+                                {"name": "projects/123456789012/locations/global/collections/default_collection"},
+                                {"name": "projects/123456789012/locations/global/collections/drive-collection"},
+                                {"name": "projects/123456789012/locations/global/collections/confluence-federated-collection"},
+                            ]
+                        },
+                    )
+                elif path.endswith("/collections/drive-collection/dataConnector"):
+                    self._send_json(
+                        200,
+                        {
+                            "name": "projects/123456789012/locations/global/collections/drive-collection/dataConnector",
+                            "dataSource": "google_drive",
+                            "state": "ACTIVE",
+                            "entities": [
+                                {
+                                    "entityName": "google_drive",
+                                    "dataStore": "projects/123456789012/locations/global/collections/drive-collection/dataStores/drive-collection_google_drive",
+                                }
+                            ],
+                        },
+                    )
+                elif path.endswith("/collections/confluence-federated-collection/dataConnector"):
+                    self._send_json(
+                        200,
+                        {
+                            "name": "projects/123456789012/locations/global/collections/confluence-federated-collection/dataConnector",
+                            "dataSource": "confluence",
+                            "state": "ACTIVE",
+                            "entities": [
+                                {
+                                    "entityName": "page",
+                                    "dataStore": "projects/123456789012/locations/global/collections/confluence-federated-collection/dataStores/confluence-federated-collection_page",
+                                }
+                            ],
+                        },
+                    )
+                elif path.endswith("/widgetConfigs/default_search_widget_config"):
+                    self._send_json(200, {"modelConfigs": {"gemini-2.5-flash": "MODEL_ENABLED"}})
+                elif path.endswith("/assistants/default_assistant/agents"):
+                    self._send_json(200, {"agents": []})
+                elif "/assistants/default_assistant/agents/" in path:
+                    agent_id = path.rsplit("/", 1)[-1]
+                    agent_name = (
+                        f"projects/123456789012/locations/global/collections/default_collection"
+                        f"/engines/test-engine/assistants/default_assistant/agents/{agent_id}"
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "name": agent_name,
+                            "displayName": state_dict["agents"].get(agent_id, agent_id),
+                            "state": "ENABLED",
+                            "sharingConfig": {"scope": "ALL_USERS"},
+                            "activeRevision": "rev-1",
+                        },
+                    )
+                else:
+                    self._send_json(404, {"error": f"Unexpected GET {path}"})
+
+            def do_POST(self):
+                path = self.path.split("?", 1)[0]
+                raw = self._read_body()
+                if path.endswith(":upload"):
+                    self._send_json(200, {"uploadedBytes": len(raw)})
+                elif path.endswith(":publish"):
+                    state_dict["publish_calls"] += 1
+                    if state_dict.get("fail_publish"):
+                        self._send_json(500, {"error": {"code": 500, "message": "Simulated publish failure"}})
+                    else:
+                        self._send_json(200, {"activeRevision": "rev-1"})
+                elif path.endswith(":requestAgentReview") or path.endswith(":enableAgent"):
+                    self._send_json(
+                        200,
+                        {"state": "ENABLED", "sharingConfig": {"scope": "ALL_USERS"}},
+                    )
+                elif path.endswith("/assistants/default_assistant/agents"):
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                    state_dict["next_agent_id"] += 1
+                    aid = f"agent-{state_dict['next_agent_id']}"
+                    state_dict["agents"][aid] = body.get("displayName", aid)
+                    if "workflowAgentDefinition" in body:
+                        state_dict["workflow_payloads"].append(body)
+                    agent_name = (
+                        f"projects/123456789012/locations/global/collections/default_collection"
+                        f"/engines/test-engine/assistants/default_assistant/agents/{aid}"
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "name": agent_name,
+                            "displayName": body.get("displayName", aid),
+                            "state": "PRIVATE",
+                            "sharingConfig": {"scope": "ALL_USERS"},
+                        },
+                    )
+                else:
+                    self._send_json(404, {"error": f"Unexpected POST {path}"})
+
+            def do_PATCH(self):
+                path = self.path.split("?", 1)[0]
+                raw = self._read_body()
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                self._send_json(
+                    200,
+                    {
+                        "name": body.get("name", path),
+                        "displayName": body.get("displayName", ""),
+                        "state": "ENABLED",
+                        "sharingConfig": body.get("sharingConfig", {"scope": "ALL_USERS"}),
+                    },
+                )
+
+        return _MarketingHandler
+
+    def _write_hubspot_sync_fixtures(self, workdir):
+        tfvars_path = os.path.join(workdir, "terraform.tfvars")
+        with open(tfvars_path, "w", encoding="utf-8") as f:
+            f.write(
+                'enable_hubspot_connector = true\n'
+                'hubspot_config = {\n'
+                '  enable_actions = true\n'
+                '}\n'
+            )
+        state_path = os.path.join(workdir, "terraform.tfstate")
+        state_data = {
+            "version": 4,
+            "resources": [
+                {
+                    "type": "google_discovery_engine_data_connector",
+                    "name": "connectors",
+                    "instances": [
+                        {
+                            "index_key": "prod-hubspot",
+                            "attributes": {
+                                "data_source": "hubspot",
+                                "connector_modes": ["FEDERATED", "ACTIONS"],
+                                "project": "test-proj",
+                                "location": "global",
+                                "collection_id": "hubspot-federated-collection",
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump(state_data, f)
+        return tfvars_path, state_path
+
+    def test_verify_wait_polls_initializing_and_refreshes_token(self):
+        """verify.py --wait must poll on raw INITIALIZING state, refresh gcloud token per poll, exit 0 when ACTIVE, and exit 1 on timeout."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(stub_dir, exist_ok=True)
+            counter_file = os.path.join(tmpdir, "gcloud_counter")
+            self._create_gcloud_stub(stub_dir, counter_file=counter_file)
+
+            # Run 1: INITIALIZING on polls 1 & 2, ACTIVE on poll 3 -> exit 0, >=3 polls, refreshed token
+            state_ok = {"connector_polls": 0, "auth_headers": [], "active_on_poll": 3, "seats": 10}
+            server_ok, base_url_ok = self._start_server(self._make_verify_handler(state_ok))
+            try:
+                env_ok = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url_ok,
+                        "PRISM_POLL_INTERVAL_SECONDS": "0.05",
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "2",
+                    },
+                )
+                proc_ok = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "verify.py"),
+                        "--project",
+                        "test-proj",
+                        "--location",
+                        "global",
+                        "--governance-mode",
+                        "none",
+                        "--wait",
+                        "10s",
+                    ],
+                    cwd=tmpdir,
+                    env=env_ok,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                server_ok.shutdown()
+                server_ok.server_close()
+
+            self.assertEqual(
+                proc_ok.returncode,
+                0,
+                f"Expected verify.py --wait 10s to exit 0 once ACTIVE:\nSTDOUT:\n{proc_ok.stdout}\nSTDERR:\n{proc_ok.stderr}",
+            )
+            self.assertGreaterEqual(
+                state_ok["connector_polls"],
+                3,
+                f"Expected >= 3 polls before ACTIVE, saw {state_ok['connector_polls']}",
+            )
+            token_nums = []
+            for hdr in state_ok["auth_headers"]:
+                m = re.match(r"^Bearer tok-(\d+)$", hdr)
+                self.assertIsNotNone(m, f"Expected sequential stub token header, got: {hdr!r}")
+                token_nums.append(int(m.group(1)))
+            self.assertGreater(
+                token_nums[-1],
+                token_nums[0],
+                f"Expected later polls to use refreshed tokens, got sequence: {token_nums}",
+            )
+
+            # Run 2: Always INITIALIZING with short --wait -> must exit 1 after polling
+            state_timeout = {"connector_polls": 0, "auth_headers": [], "active_on_poll": None, "seats": 10}
+            server_to, base_url_to = self._start_server(self._make_verify_handler(state_timeout))
+            try:
+                env_to = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url_to,
+                        "PRISM_POLL_INTERVAL_SECONDS": "0.1",
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "2",
+                    },
+                )
+                proc_to = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "verify.py"),
+                        "--project",
+                        "test-proj",
+                        "--location",
+                        "global",
+                        "--governance-mode",
+                        "none",
+                        "--wait",
+                        "1s",
+                    ],
+                    cwd=tmpdir,
+                    env=env_to,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                server_to.shutdown()
+                server_to.server_close()
+
+            self.assertEqual(
+                proc_to.returncode,
+                1,
+                f"Expected verify.py to exit 1 when connector stays INITIALIZING:\nSTDOUT:\n{proc_to.stdout}\nSTDERR:\n{proc_to.stderr}",
+            )
+            self.assertGreaterEqual(
+                state_timeout["connector_polls"],
+                2,
+                f"Expected multiple polls before timeout, saw {state_timeout['connector_polls']}",
+            )
+
+    def test_verify_http_timeout_prevents_hang(self):
+        """verify.py must enforce PRISM_HTTP_TIMEOUT_SECONDS and exit non-zero quickly when server stalls."""
+        stop_event = threading.Event()
+        hits = {"count": 0}
+
+        class _HangingHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                hits["count"] += 1
+                stop_event.wait(timeout=15)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(stub_dir, exist_ok=True)
+            self._create_gcloud_stub(stub_dir, token="tok-timeout")
+
+            server, base_url = self._start_server(_HangingHandler)
+            try:
+                env = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "0.5",
+                    },
+                )
+                t0 = time.monotonic()
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "verify.py"),
+                        "--project",
+                        "test-proj",
+                        "--location",
+                        "global",
+                        "--governance-mode",
+                        "none",
+                    ],
+                    cwd=tmpdir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                elapsed = time.monotonic() - t0
+            finally:
+                stop_event.set()
+                server.shutdown()
+                server.server_close()
+
+            self.assertGreaterEqual(hits["count"], 1, "Expected verify.py to hit the local hanging fake")
+            self.assertLess(elapsed, 5.0, f"verify.py took {elapsed:.2f}s; expected < 5s with 0.5s HTTP timeout")
+            self.assertNotEqual(proc.returncode, 0, "Expected non-zero exit when HTTP requests time out")
+
+    def test_verify_seat_shortfall_fails(self):
+        """verify.py must exit 1 when active license seats are fewer than seat_count in license_allocations.json."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(stub_dir, exist_ok=True)
+            self._create_gcloud_stub(stub_dir, token="tok-seats")
+
+            cfg_path = os.path.join(tmpdir, "license_allocations.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "location": "global",
+                        "allocations": [
+                            {"project_id": "test-proj", "seat_count": 10}
+                        ],
+                    },
+                    f,
+                )
+
+            state = {"connector_polls": 0, "auth_headers": [], "active_on_poll": 1, "seats": 5}
+            server, base_url = self._start_server(self._make_verify_handler(state))
+            try:
+                env = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "2",
+                    },
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "verify.py"),
+                        "--config-file",
+                        cfg_path,
+                        "--governance-mode",
+                        "none",
+                    ],
+                    cwd=tmpdir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            self.assertEqual(
+                proc.returncode,
+                1,
+                f"Expected verify.py to exit 1 on seat shortfall (5 < 10):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+    def test_deploy_marketing_resolves_real_connector_collection_paths(self):
+        """deploy_marketing_assets.py must resolve real connector collection paths for dataStoreSpecs, never default_collection."""
+        expected_paths = {
+            "projects/123456789012/locations/global/collections/drive-collection/dataStores/drive-collection_google_drive",
+            "projects/123456789012/locations/global/collections/confluence-federated-collection/dataStores/confluence-federated-collection_page",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(stub_dir, exist_ok=True)
+            self._create_gcloud_stub(stub_dir, token="tok-mkt")
+
+            state = {
+                "next_agent_id": 0,
+                "agents": {},
+                "workflow_payloads": [],
+                "publish_calls": 0,
+                "fail_publish": False,
+            }
+            server, base_url = self._start_server(self._make_marketing_handler(state))
+            try:
+                env = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                        "PRISM_UPLOAD_BASE_URL": f"{base_url}/upload/v1alpha",
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "5",
+                    },
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "deploy_marketing_assets.py"),
+                        "--project",
+                        "test-proj",
+                        "--json",
+                    ],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"deploy_marketing_assets.py failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertGreaterEqual(
+                len(state["workflow_payloads"]),
+                1,
+                "Expected fake Discovery Engine to receive workflow agent POST payloads",
+            )
+            for payload in state["workflow_payloads"]:
+                specs = payload.get("dataStoreSpecs", {}).get("specs", [])
+                actual_paths = {s.get("dataStore") for s in specs}
+                self.assertEqual(
+                    actual_paths,
+                    expected_paths,
+                    f"dataStoreSpecs must use real connector collections, got: {actual_paths}",
+                )
+                for p in actual_paths:
+                    self.assertNotIn("/collections/default_collection/", p)
+
+    def test_deploy_marketing_propagates_publish_failure(self):
+        """deploy_marketing_assets.py must exit non-zero when :publish returns HTTP 500."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(stub_dir, exist_ok=True)
+            self._create_gcloud_stub(stub_dir, token="tok-mkt-fail")
+
+            state = {
+                "next_agent_id": 0,
+                "agents": {},
+                "workflow_payloads": [],
+                "publish_calls": 0,
+                "fail_publish": True,
+            }
+            server, base_url = self._start_server(self._make_marketing_handler(state))
+            try:
+                env = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                        "PRISM_UPLOAD_BASE_URL": f"{base_url}/upload/v1alpha",
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "5",
+                    },
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "deploy_marketing_assets.py"),
+                        "--project",
+                        "test-proj",
+                        "--json",
+                    ],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            self.assertGreaterEqual(state["publish_calls"], 1, "Expected :publish endpoint to be called")
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                f"Expected non-zero exit when :publish returns HTTP 500:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+    def test_sync_workspace_actions_propagates_patch_failure(self):
+        """configure.py --sync-workspace-actions must exit 1 when the Discovery Engine PATCH returns HTTP 500."""
+        recorded = {"patches": []}
+
+        class _PatchFailHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_PATCH(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                recorded["patches"].append({"path": self.path, "body": raw.decode("utf-8", errors="replace")})
+                err = json.dumps({"error": {"code": 500, "message": "Simulated PATCH failure"}}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workdir = os.path.join(tmpdir, "work")
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(workdir, exist_ok=True)
+            os.makedirs(stub_dir, exist_ok=True)
+            self._create_gcloud_stub(stub_dir, token="tok-sync-fail")
+            self._write_hubspot_sync_fixtures(workdir)
+
+            server, base_url = self._start_server(_PatchFailHandler)
+            try:
+                env = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "5",
+                        "TF_VAR_hubspot_auth": json.dumps(
+                            {"client_id": "hs-client-fail", "client_secret": "hs-secret-fail"}
+                        ),
+                    },
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "configure.py"),
+                        "--sync-workspace-actions",
+                        "--workdir",
+                        workdir,
+                    ],
+                    cwd=workdir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            self.assertGreaterEqual(len(recorded["patches"]), 1, "Expected PATCH request to hit local fake")
+            self.assertEqual(
+                proc.returncode,
+                1,
+                f"Expected exit 1 on PATCH HTTP 500:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+    def test_hubspot_action_params_auth_key_parity(self):
+        """HubSpot actionConfig.actionParams must match main.tf BYO OAuth pairs (including auth_key=ByoOAuth) plus schema when client_id is set, and omit all 4 when absent."""
+        # Independent oracle copied from main.tf hubspot_connector_action_params
+        oracle_pairs = {
+            "auth_type": "OAUTH",
+            "auth_key": "ByoOAuth",
+            "client_id": "hs-byo-client-id",
+            "client_secret": "hs-byo-client-secret",
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Part 1: Direct call to resolve_hubspot_auth() (requires no HTTP seam)
+            empty_dir = os.path.join(tmpdir, "empty")
+            os.makedirs(empty_dir, exist_ok=True)
+            with patch.dict(
+                os.environ,
+                {
+                    "TF_VAR_hubspot_auth": json.dumps(
+                        {
+                            "client_id": oracle_pairs["client_id"],
+                            "client_secret": oracle_pairs["client_secret"],
+                        }
+                    )
+                },
+                clear=False,
+            ):
+                direct_params = configure_module.resolve_hubspot_auth(tfvars={}, workdir=empty_dir)
+
+            for k, v in oracle_pairs.items():
+                self.assertEqual(
+                    direct_params.get(k),
+                    v,
+                    f"resolve_hubspot_auth() missing or mismatched '{k}': got {direct_params}",
+                )
+            self.assertEqual(
+                set(direct_params.keys()) - set(oracle_pairs.keys()),
+                {"schema"},
+                f"Expected only 'schema' alongside Terraform BYO OAuth pairs, got: {direct_params}",
+            )
+
+            # Part 2: Full configure.py --sync-workspace-actions against fake PATCH server
+            recorded = {"bodies": []}
+
+            class _PatchCaptureHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_PATCH(self):
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b""
+                    recorded["bodies"].append(json.loads(raw.decode("utf-8")) if raw else {})
+                    resp = json.dumps({"status": "ok"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+
+            workdir = os.path.join(tmpdir, "work")
+            stub_dir = os.path.join(tmpdir, "stubs")
+            os.makedirs(workdir, exist_ok=True)
+            os.makedirs(stub_dir, exist_ok=True)
+            self._create_gcloud_stub(stub_dir, token="tok-hs-sync")
+            self._write_hubspot_sync_fixtures(workdir)
+
+            server, base_url = self._start_server(_PatchCaptureHandler)
+            try:
+                # Case 1: client_id + client_secret set
+                env_case1 = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "5",
+                        "TF_VAR_hubspot_auth": json.dumps(
+                            {
+                                "client_id": oracle_pairs["client_id"],
+                                "client_secret": oracle_pairs["client_secret"],
+                            }
+                        ),
+                    },
+                )
+                proc1 = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "configure.py"),
+                        "--sync-workspace-actions",
+                        "--workdir",
+                        workdir,
+                    ],
+                    cwd=workdir,
+                    env=env_case1,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+                # Case 2: no client_id (oauth_access_token only)
+                env_case2 = self._clean_env(
+                    stub_dir,
+                    {
+                        "PRISM_DISCOVERYENGINE_BASE_URL": base_url,
+                        "PRISM_HTTP_TIMEOUT_SECONDS": "5",
+                        "TF_VAR_hubspot_auth": json.dumps(
+                            {"oauth_access_token": "hs-private-app-token-only"}
+                        ),
+                    },
+                )
+                proc2 = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(REPO_ROOT, "scripts", "configure.py"),
+                        "--sync-workspace-actions",
+                        "--workdir",
+                        workdir,
+                    ],
+                    cwd=workdir,
+                    env=env_case2,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            self.assertEqual(
+                proc1.returncode,
+                0,
+                f"Case 1 sync failed:\nSTDOUT:\n{proc1.stdout}\nSTDERR:\n{proc1.stderr}",
+            )
+            self.assertEqual(
+                proc2.returncode,
+                0,
+                f"Case 2 sync failed:\nSTDOUT:\n{proc2.stdout}\nSTDERR:\n{proc2.stderr}",
+            )
+            self.assertEqual(len(recorded["bodies"]), 2, f"Expected 2 PATCH requests, got {len(recorded['bodies'])}")
+
+            params_case1 = recorded["bodies"][0].get("actionConfig", {}).get("actionParams", {})
+            for k, v in oracle_pairs.items():
+                self.assertEqual(
+                    params_case1.get(k),
+                    v,
+                    f"Case 1 PATCH actionParams missing or mismatched '{k}': {params_case1}",
+                )
+            self.assertEqual(
+                set(params_case1.keys()) - set(oracle_pairs.keys()),
+                {"schema"},
+                f"Case 1 PATCH actionParams extra keys must be only 'schema': {params_case1}",
+            )
+
+            params_case2 = recorded["bodies"][1].get("actionConfig", {}).get("actionParams", {})
+            for forbidden in ("auth_type", "auth_key", "client_id", "client_secret"):
+                self.assertNotIn(
+                    forbidden,
+                    params_case2,
+                    f"Case 2 (no client_id) PATCH actionParams must not send '{forbidden}': {params_case2}",
+                )
 
 
 if __name__ == "__main__":

@@ -1651,6 +1651,7 @@ def resolve_hubspot_auth(tfvars=None, workdir="."):
         if cid:
             out = dict(base_params)
             out["auth_type"] = "OAUTH"
+            out["auth_key"] = "ByoOAuth"
             out["client_id"] = cid
             if csec:
                 out["client_secret"] = csec
@@ -1664,6 +1665,7 @@ def sync_workspace_actions(workdir=".", state_path=None, tfvars_path=None):
     Persist actionConfig.isActionConfigured = true in Spanner for enabled Workspace and HubSpot action connectors.
     Because ActionConfig.is_action_configured is marked OUTPUT_ONLY in data_connector.proto,
     Terraform's google_discovery_engine_data_connector omits it on create/update.
+    Returns (synced_count, failed_count).
     """
     actual_tfvars = tfvars_path or os.path.join(workdir, "terraform.tfvars")
     actual_state = state_path or os.path.join(workdir, "terraform.tfstate")
@@ -1674,46 +1676,28 @@ def sync_workspace_actions(workdir=".", state_path=None, tfvars_path=None):
     hs_enabled = bool(tfvars.get("enable_hubspot_connector")) and bool(hubspot_cfg.get("enable_actions"))
 
     if not ws_enabled and not hs_enabled:
-        return 0
+        return 0, 0
 
     client_id, client_secret = resolve_workspace_oauth(tfvars, workdir=workdir) if ws_enabled else ("", "")
     if ws_enabled and not client_id:
         print("[WARN] Workspace Actions enabled, but OAuth client_id not found; skipping Workspace actionConfig sync.", file=sys.stderr)
         if not hs_enabled:
-            return 0
+            return 0, 0
 
     hs_action_params = resolve_hubspot_auth(tfvars, workdir=workdir) if hs_enabled else {}
 
     if not os.path.exists(actual_state):
-        return 0
+        return 0, 0
 
     try:
         with open(actual_state, "r", encoding="utf-8") as f:
             state = json.load(f)
     except Exception as e:
-        print(f"[WARN] Could not read state file {actual_state}: {e}", file=sys.stderr)
-        return 0
-
-    token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN", "").strip()
-    if not token:
-        try:
-            res = subprocess.run(
-                ["gcloud", "auth", "print-access-token"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if res.returncode == 0:
-                token = res.stdout.strip()
-        except Exception:
-            pass
-
-    if not token:
-        print("[WARN] Could not obtain GCP access token for actionConfig sync.", file=sys.stderr)
-        return 0
+        print(f"[ERROR] Could not read state file {actual_state}: {e}", file=sys.stderr)
+        return 0, 1
 
     ws_sources = {"google_calendar", "google_mail", "google_drive", "google_chat"}
-    synced = 0
+    targets = []
     for resource in state.get("resources", []):
         if resource.get("type") != "google_discovery_engine_data_connector":
             continue
@@ -1745,43 +1729,88 @@ def sync_workspace_actions(workdir=".", state_path=None, tfvars_path=None):
             if not (project and collection_id):
                 continue
 
-            url = (
-                f"https://discoveryengine.googleapis.com/v1alpha/projects/{project}"
-                f"/locations/{location}/collections/{collection_id}/dataConnector?updateMask=actionConfig"
-            )
-            action_cfg_payload = {
-                "isActionConfigured": True,
-                "createBapConnection": True,
-            }
-            if action_params:
-                action_cfg_payload["actionParams"] = action_params
+            targets.append((project, location, collection_id, data_source, action_params))
 
-            payload = {
-                "name": f"projects/{project}/locations/{location}/collections/{collection_id}/dataConnector",
-                "actionConfig": action_cfg_payload,
-            }
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                    "X-Goog-User-Project": project,
-                },
-                method="PATCH",
-            )
+    if not targets:
+        return 0, 0
+
+    token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN", "").strip()
+    if not token:
+        for cmd in (
+            ["gcloud", "auth", "print-access-token"],
+            ["gcloud", "auth", "application-default", "print-access-token"],
+        ):
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    resp.read()
-                print(f"[SYNC] Persisted actionConfig.isActionConfigured=true for {collection_id} ({data_source}) in {project}")
-                synced += 1
-            except urllib.error.HTTPError as e:
-                err_body = e.read().decode("utf-8", errors="replace")
-                print(f"[WARN] Failed to sync actionConfig for {collection_id} ({data_source}): HTTP {e.code} {err_body}", file=sys.stderr)
-            except Exception as e:
-                print(f"[WARN] Failed to sync actionConfig for {collection_id} ({data_source}): {e}", file=sys.stderr)
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    token = res.stdout.strip()
+                    break
+            except Exception:
+                continue
 
-    return synced
+    if not token:
+        print("[ERROR] Could not obtain GCP access token for actionConfig sync.", file=sys.stderr)
+        return 0, len(targets)
+
+    api_base = os.environ.get("PRISM_DISCOVERYENGINE_BASE_URL", "").strip().rstrip("/")
+    if not api_base:
+        api_base = "https://discoveryengine.googleapis.com"
+
+    raw_timeout = os.environ.get("PRISM_HTTP_TIMEOUT_SECONDS", "").strip()
+    try:
+        http_timeout = float(raw_timeout) if raw_timeout else 30.0
+        if http_timeout <= 0:
+            http_timeout = 30.0
+    except ValueError:
+        http_timeout = 30.0
+
+    synced = 0
+    failed = 0
+    for project, location, collection_id, data_source, action_params in targets:
+        url = (
+            f"{api_base}/v1alpha/projects/{project}"
+            f"/locations/{location}/collections/{collection_id}/dataConnector?updateMask=actionConfig"
+        )
+        action_cfg_payload = {
+            "isActionConfigured": True,
+            "createBapConnection": True,
+        }
+        if action_params:
+            action_cfg_payload["actionParams"] = action_params
+
+        payload = {
+            "name": f"projects/{project}/locations/{location}/collections/{collection_id}/dataConnector",
+            "actionConfig": action_cfg_payload,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "X-Goog-User-Project": project,
+            },
+            method="PATCH",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+                resp.read()
+            print(f"[SYNC] Persisted actionConfig.isActionConfigured=true for {collection_id} ({data_source}) in {project}")
+            synced += 1
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            print(f"[ERROR] Failed to sync actionConfig for {collection_id} ({data_source}): HTTP {e.code} {err_body}", file=sys.stderr)
+            failed += 1
+        except Exception as e:
+            print(f"[ERROR] Failed to sync actionConfig for {collection_id} ({data_source}): {e}", file=sys.stderr)
+            failed += 1
+
+    return synced, failed
 
 
 def main():
@@ -1809,8 +1838,8 @@ def main():
 
     # 0. Post-Apply Workspace ActionConfig Sync
     if args.sync_workspace_actions:
-        sync_workspace_actions(workdir=workdir, state_path=state_path, tfvars_path=tfvars_path)
-        sys.exit(0)
+        _synced, failed = sync_workspace_actions(workdir=workdir, state_path=state_path, tfvars_path=tfvars_path)
+        sys.exit(1 if failed else 0)
 
     # 1. Stage 2 Enablement Helper
     if args.enable_connectors:

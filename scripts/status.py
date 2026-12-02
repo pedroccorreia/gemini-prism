@@ -927,7 +927,9 @@ def print_dwd_checklist():
                         "Content-Type": "application/json",
                     },
                 )
-                resp = json.loads(urllib.request.urlopen(req).read().decode())
+                timeout = float(os.environ.get("PRISM_HTTP_TIMEOUT_SECONDS", "30"))
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    resp = json.loads(r.read().decode())
                 uid = resp.get("response", {}).get("uniqueId")
                 if uid:
                     info["client_id"] = uid

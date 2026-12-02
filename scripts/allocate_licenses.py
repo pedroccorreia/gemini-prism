@@ -6,14 +6,16 @@ Allocate, distribute, and manage Gemini Enterprise seat licenses across GCP cust
 import argparse
 import json
 import os
-import re
-import stat
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
+
+try:
+    from scripts import _prism_config
+except ImportError:
+    import _prism_config
 
 
 def get_access_token():
@@ -341,135 +343,13 @@ def emit_tfvars(allocations, location, token):
     return output_str
 
 
-def _format_license_config_names_block(license_config_names):
-    """Format a clean HCL `license_config_names = { ... }` assignment block."""
-    lines = ["license_config_names = {"]
-    for env_key, full_name in license_config_names.items():
-        lines.append(f"  {json.dumps(str(env_key))} = {json.dumps(str(full_name))}")
-    lines.append("}")
-    return "\n".join(lines)
-
-
-def _find_tfvars_block_span(content, var_name):
-    """Locate (start, end) character span of a top-level `<var_name> = { ... }` block."""
-    pattern = re.compile(rf"^[ \t]*{re.escape(var_name)}[ \t]*=[ \t]*\{{", re.MULTILINE)
-    match = pattern.search(content)
-    if not match:
-        return None
-
-    start = match.start()
-    i = match.end() - 1
-    depth = 0
-    in_string = False
-    in_line_comment = False
-    in_block_comment = False
-    n = len(content)
-
-    while i < n:
-        ch = content[i]
-        nxt = content[i + 1] if i + 1 < n else ""
-
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-
-        if in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-
-        if in_string:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                in_string = False
-            i += 1
-            continue
-
-        if ch == "#":
-            in_line_comment = True
-            i += 1
-            continue
-        if ch == "/" and nxt == "/":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = True
-            i += 2
-            continue
-        if ch == '"':
-            in_string = True
-            i += 1
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return (start, i + 1)
-        i += 1
-
-    return None
-
-
 def write_license_config_names_tfvars(tfvars_path, license_config_names):
-    """Persist `license_config_names` to tfvars_path atomically, preserving comments."""
-    block = _format_license_config_names_block(license_config_names)
-    abs_path = os.path.abspath(tfvars_path)
-    parent_dir = os.path.dirname(abs_path) or "."
-    os.makedirs(parent_dir, exist_ok=True)
-
-    existing = ""
-    existing_mode = None
-    if os.path.exists(abs_path):
-        existing_mode = stat.S_IMODE(os.stat(abs_path).st_mode)
-        with open(abs_path, "r", encoding="utf-8") as f:
-            existing = f.read()
-
-    if existing:
-        span = _find_tfvars_block_span(existing, "license_config_names")
-        if span is not None:
-            start, end = span
-            new_content = existing[:start] + block + existing[end:]
-        else:
-            sep = "" if existing.endswith("\n\n") else ("\n" if existing.endswith("\n") else "\n\n")
-            new_content = existing + sep + block + "\n"
-    else:
-        new_content = block + "\n"
-
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=parent_dir,
-            prefix=".tfvars.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_f:
-            tmp_path = tmp_f.name
-            tmp_f.write(new_content)
-            tmp_f.flush()
-            os.fsync(tmp_f.fileno())
-        if existing_mode is not None:
-            os.chmod(tmp_path, existing_mode)
-        os.replace(tmp_path, abs_path)
-        tmp_path = None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
-    return block
+    """Persist `license_config_names` to tfvars_path atomically via _prism_config."""
+    return _prism_config.save_config_updates(
+        tfvars_path,
+        {"license_config_names": dict(license_config_names)},
+        allow_enable=True,
+    )
 
 
 class _TrackExplicitAction(argparse.Action):
@@ -607,9 +487,9 @@ def main():
     parser.add_argument("--emit-tfvars", action="store_true", help="Emit license_config_names HCL block for terraform.tfvars.")
     parser.add_argument(
         "--tfvars-file",
-        default="terraform.tfvars",
+        default=None,
         action=_TrackExplicitAction,
-        help="Path to terraform.tfvars for persisting license_config_names after --distribute (default: terraform.tfvars).",
+        help="Path to terraform.tfvars.json or terraform.tfvars for persisting license_config_names after --distribute.",
     )
     parser.add_argument(
         "--no-auto-bind",
@@ -760,12 +640,13 @@ def main():
                         sys.exit(1)
 
                 tfvars_explicit = getattr(args, "_tfvars_file_explicit", False)
-                if active_map and (os.path.exists(args.tfvars_file) or tfvars_explicit):
+                target_tfvars = args.tfvars_file if tfvars_explicit else _prism_config.resolve_config_path(".")
+                if active_map and (os.path.exists(target_tfvars) or tfvars_explicit):
                     try:
-                        write_license_config_names_tfvars(args.tfvars_file, active_map)
-                        print(f"\nPersisted license_config_names to {args.tfvars_file}")
+                        write_license_config_names_tfvars(target_tfvars, active_map)
+                        print(f"\nPersisted license_config_names to {target_tfvars}")
                     except Exception as e:
-                        print(f"\n[FATAL] Failed persisting license_config_names to {args.tfvars_file}: {e}", file=sys.stderr)
+                        print(f"\n[FATAL] Failed persisting license_config_names to {target_tfvars}: {e}", file=sys.stderr)
                         sys.exit(1)
         return
 

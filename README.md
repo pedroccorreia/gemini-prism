@@ -79,7 +79,7 @@ Because Google Workspace Domain-Wide Delegation (DWD) can only be authorized *af
 
 | Stage | Owner | Primary Command | Outcome & Gate Condition |
 | :---: | :--- | :--- | :--- |
-| **0** | 🤖 Agent + 👤 Human | `make configure && make check-inputs` | Populates `terraform.tfvars`, selects `planned_connectors` & `geap_governance_mode`, audits IAM/ADC (`enable_*` stays `false`). |
+| **0** | 🤖 Agent + 👤 Human | `make configure && make check-inputs` | Populates `terraform.tfvars.json` (or legacy `terraform.tfvars`), selects `planned_connectors` & `geap_governance_mode`, audits IAM/ADC (`enable_*` stays `false`). |
 | **1** | 🤖 Agent | `make plan-foundation && make apply-foundation` | Creates isolated GCP projects, `GSUITE` IdP ACLs, Cloud Identity groups, User Stores, and Service Agent DWD Client IDs. |
 | **2** | 🔐 **Human Gate** | `make dwd-checklist` → `make enable-connectors` | Admins authorize Workspace DWD & SaaS OAuth/keys (`status.py` exits `2` until `make enable-connectors` validates & unlocks Stage 3). |
 | **3** | 🤖 Agent | `make plan-connectors && make apply-connectors` | Provisions federated/action connectors, flattens data stores into the Unified Search Engine, and configures `default_assistant`. |
@@ -100,7 +100,7 @@ Because Google Workspace Domain-Wide Delegation (DWD) can only be authorized *af
 
 ### 2. Configure & Audit Inputs (Stage 0)
 
-Run the zero-dependency interactive terminal wizard (or copy [`terraform.tfvars.example`](terraform.tfvars.example) to `terraform.tfvars`):
+Run the zero-dependency interactive terminal wizard — Prism writes native `terraform.tfvars.json` as its primary config format (managed atomically by `scripts/_prism_config.py`), while remaining backwards-compatible with legacy HCL `terraform.tfvars` (copy [`terraform.tfvars.example`](terraform.tfvars.example) to `terraform.tfvars`):
 
 <div align="center">
   <img src="assets/prism-cli-preview.svg" alt="Prism Interactive CLI Onboarding & Status Engine" width="96%" />
@@ -112,24 +112,27 @@ make check-inputs   # Audits missing/placeholder variables with console URLs & l
 make status         # Prints live stage, owner (AGENT vs HUMAN), and exact next command
 ```
 
-Minimal `terraform.tfvars` footprint:
+> [!TIP]
+> **Migrating an existing HCL `terraform.tfvars`:** Run `python3 scripts/_prism_config.py --import-hcl terraform.tfvars`. This writes `terraform.tfvars.json` and preserves `terraform.tfvars.bak`. Because Terraform loads both files when present (`terraform.tfvars.json` loads after `terraform.tfvars` and overrides overlapping keys, while non-overlapping HCL keys still load), remove or archive `terraform.tfvars` once verified so only one file is active.
 
-```hcl
-customer_id           = "acme"
-customer_name         = "Acme Corp"
-environments          = ["non-prod", "prod"]
-company_domain        = "acme.com"
-workspace_customer_id = "C01234567"
-billing_account       = "0X1XXX-XXXXXX-XXXXXX"
-folder_id             = "123456789012"
+Minimal `terraform.tfvars.json` footprint:
 
-planned_connectors    = ["workspace", "jira", "confluence", "slack"]
-geap_governance_mode  = "foundation" # or "none"
-enable_connectors     = false        # Flipped automatically in Stage 2 via `make enable-connectors`
-
-seat_allocations = {
-  prod     = 50
-  non-prod = 5
+```json
+{
+  "customer_id": "acme",
+  "customer_name": "Acme Corp",
+  "environments": ["non-prod", "prod"],
+  "company_domain": "acme.com",
+  "workspace_customer_id": "C01234567",
+  "billing_account": "0X1XXX-XXXXXX-XXXXXX",
+  "folder_id": "123456789012",
+  "planned_connectors": ["workspace", "jira", "confluence", "slack"],
+  "geap_governance_mode": "foundation",
+  "enable_connectors": false,
+  "seat_allocations": {
+    "prod": 50,
+    "non-prod": 5
+  }
 }
 ```
 
@@ -172,6 +175,7 @@ make test                        # Run contract tests (test_red.py), fmt & terra
 ├── config/                  # Declarative seat allocation template & Terraform-emitted runtime mapping
 ├── docs/                    # Enterprise connectors release matrix (CONNECTORS_ROADMAP.md) & review roadmap
 ├── scripts/
+│   ├── _prism_config.py     # Atomic terraform.tfvars.json reader/writer & one-way HCL importer
 │   ├── status.py            # Live Stage 0–5 state machine & admin checklist renderer
 │   ├── configure.py         # Zero-dependency TTY/JSON onboarding wizard & Stage 2 gate validator
 │   ├── plan_guard.py        # Non-destructive .tfplan barrier (refuses deletes/replacements)

@@ -467,7 +467,13 @@ make enable-connectors
 4. **Missing-Variable Audit (`make check-inputs`):**
    Compares `terraform.tfvars` against `planned_connectors`, highlighting missing and placeholder variables alongside exact admin console URLs, CLI lookup commands, required IAM roles, and official Help Center documentation.
 5. **Stage 2 Enablement Helper (`make enable-connectors`):**
-   After Foundation apply and Stage 2 authorizations are complete, `make enable-connectors` validates prerequisites (Workspace customer ID/domain, Jira/Confluence URI & credentials, Slack URI, HubSpot Service Key in `TF_VAR_hubspot_auth`, People Directory scopes) and automatically flips the corresponding `enable_* = true` flags in `terraform.tfvars`.
+   After Foundation apply and Stage 2 authorizations are complete, `make enable-connectors` validates prerequisites (Workspace customer ID/domain, Jira/Confluence URI & credentials, Slack URI, HubSpot Service Key in `TF_VAR_hubspot_auth`, People Directory scopes) and automatically flips the corresponding `enable_* = true` flags in `terraform.tfvars.json` (or legacy `terraform.tfvars`).
+6. **Native `terraform.tfvars.json` & HCL Migration (`scripts/_prism_config.py`):**
+   Prism stores customer configuration in native `terraform.tfvars.json` as its primary format, read and written atomically by `scripts/_prism_config.py`, while remaining backwards-compatible with legacy HCL `terraform.tfvars`. Operators migrating an existing `terraform.tfvars` can run:
+   ```bash
+   python3 scripts/_prism_config.py --import-hcl terraform.tfvars
+   ```
+   This writes `terraform.tfvars.json` and preserves `terraform.tfvars.bak`. Because Terraform loads both files when present (`terraform.tfvars.json` loads after `terraform.tfvars` and takes precedence on overlapping keys, while non-overlapping keys from `terraform.tfvars` still load), remove or archive `terraform.tfvars` once verified so only one config file is active.
 
 #### 2.5 Post-Deployment Health Verification with `scripts/verify.py`
 
@@ -515,7 +521,7 @@ make test
 2. Configure customer values and select planned enterprise connectors:
    - **Interactive Wizard (Humans)**: Run `make configure` to launch the multi-select combo-box.
    - **Cross-Harness (Agents)**: Inspect `interactive_questions` from `make status ARGS="--json"` and apply via `python3 scripts/configure.py --apply-json '<json>'`.
-   - **Manual Configuration**: Alternatively, copy `cp terraform.tfvars.example terraform.tfvars` and edit customer values.
+   - **Manual Configuration**: Alternatively, edit `terraform.tfvars.json` directly (or copy `cp terraform.tfvars.example terraform.tfvars` for legacy HCL).
    Ensure `planned_connectors` records your intended connectors (e.g. `["workspace", "jira", "confluence", "slack", "hubspot"]`), while `enable_connectors = false`, `enable_jira_connector = false`, `enable_confluence_connector = false`, `enable_slack_connector = false`, and `enable_hubspot_connector = false` remain `false` for Stage 1:
    ```yaml
    customer_id                 = "acme"

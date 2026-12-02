@@ -1,7 +1,6 @@
 .PHONY: status configure check-inputs enable-connectors plan-foundation apply-foundation plan-governance apply-governance dwd-checklist workspace-actions-checklist jira-checklist confluence-checklist slack-checklist people-checklist hubspot-checklist geap-checklist plan-connectors apply-connectors licenses-dryrun licenses licenses-list verify check-marketing package-marketing deploy-marketing test help
 
 WAIT ?= 15m
-export GOOGLE_OAUTH_ACCESS_TOKEN ?= $(shell gcloud auth print-access-token 2>/dev/null)
 
 help:
 	@echo ""
@@ -50,13 +49,13 @@ enable-connectors:
 	python3 scripts/configure.py --enable-connectors $(ARGS)
 
 plan-foundation:
-	@mkdir -p .plans
-	terraform plan -input=false -var="enable_connectors=false" -var="enable_jira_connector=false" -var="enable_confluence_connector=false" -var="enable_slack_connector=false" -var="enable_people_directory_connector=false" -var="enable_hubspot_connector=false" -out=.plans/foundation.tfplan
+	@mkdir -m 0700 -p .plans && chmod 0700 .plans
+	(umask 077 && python3 scripts/credentials.py --with-token --exec -- terraform plan -input=false -var="enable_connectors=false" -var="enable_jira_connector=false" -var="enable_confluence_connector=false" -var="enable_slack_connector=false" -var="enable_people_directory_connector=false" -var="enable_hubspot_connector=false" -out=.plans/foundation.tfplan) && chmod 0600 .plans/foundation.tfplan
 	python3 scripts/plan_guard.py .plans/foundation.tfplan
 
 apply-foundation:
 	python3 scripts/plan_guard.py .plans/foundation.tfplan
-	terraform apply -input=false .plans/foundation.tfplan
+	python3 scripts/credentials.py --with-token --exec -- terraform apply -input=false .plans/foundation.tfplan
 
 dwd-checklist:
 	@python3 scripts/status.py --dwd-checklist
@@ -83,22 +82,22 @@ geap-checklist:
 	@python3 scripts/status.py --geap-checklist
 
 plan-governance:
-	@mkdir -p .plans
-	terraform plan -input=false -target=google_project_service.services -target=google_project_service_identity.geap_sa -target=google_project_iam_member.group_admins_geap -out=.plans/governance.tfplan
+	@mkdir -m 0700 -p .plans && chmod 0700 .plans
+	(umask 077 && python3 scripts/credentials.py --with-token --exec -- terraform plan -input=false -target=google_project_service.services -target=google_project_service_identity.geap_sa -target=google_project_iam_member.group_admins_geap -out=.plans/governance.tfplan) && chmod 0600 .plans/governance.tfplan
 	python3 scripts/plan_guard.py .plans/governance.tfplan
 
 apply-governance:
 	python3 scripts/plan_guard.py .plans/governance.tfplan
-	terraform apply -input=false .plans/governance.tfplan
+	python3 scripts/credentials.py --with-token --exec -- terraform apply -input=false .plans/governance.tfplan
 
 plan-connectors:
-	@mkdir -p .plans
-	set -a; [ -f .env.jira ] && . ./.env.jira; [ -f .env.workspace ] && . ./.env.workspace; [ -f .env.hubspot ] && . ./.env.hubspot; set +a; terraform plan -input=false -out=.plans/connectors.tfplan
+	@mkdir -m 0700 -p .plans && chmod 0700 .plans
+	(umask 077 && python3 scripts/credentials.py --with-token --exec -- terraform plan -input=false -out=.plans/connectors.tfplan) && chmod 0600 .plans/connectors.tfplan
 	python3 scripts/plan_guard.py .plans/connectors.tfplan
 
 apply-connectors:
 	python3 scripts/plan_guard.py .plans/connectors.tfplan
-	set -a; [ -f .env.jira ] && . ./.env.jira; [ -f .env.workspace ] && . ./.env.workspace; [ -f .env.hubspot ] && . ./.env.hubspot; set +a; terraform apply -input=false .plans/connectors.tfplan && python3 scripts/configure.py --sync-workspace-actions
+	python3 scripts/credentials.py --with-token --exec -- terraform apply -input=false .plans/connectors.tfplan && python3 scripts/configure.py --sync-workspace-actions
 
 licenses-dryrun:
 	python3 scripts/allocate_licenses.py --distribute --dry-run

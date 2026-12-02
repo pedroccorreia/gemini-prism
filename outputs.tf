@@ -79,7 +79,7 @@ output "jira_checklist" {
     for k, v in local.environments : k => {
       project_id                   = google_project.projects[k].project_id
       instance_uri                 = try(coalesce(var.jira_config.instance_uri), "")
-      instance_id                  = try(nonsensitive(local.effective_jira_instance_id), local.effective_jira_instance_id)
+      instance_id                  = local.effective_jira_instance_id
       auth_type                    = local.effective_jira_auth_type
       data_source_version          = local.effective_jira_version
       oauth_ingestion_callback_url = "https://vertexaisearch.cloud.google.com/console/oauth/jira_oauth.html"
@@ -129,7 +129,7 @@ output "confluence_checklist" {
     for k, v in local.environments : k => {
       project_id                   = google_project.projects[k].project_id
       instance_uri                 = try(coalesce(local.effective_confluence_instance_uri), "")
-      instance_id                  = nonsensitive(local.effective_confluence_instance_id)
+      instance_id                  = local.effective_confluence_instance_id
       auth_type                    = local.effective_confluence_auth_type
       data_source_version          = local.effective_confluence_version
       oauth_ingestion_callback_url = "https://vertexaisearch.cloud.google.com/console/oauth/confluence_oauth.html"
@@ -208,7 +208,7 @@ output "slack_checklist" {
     for k, v in local.environments : k => {
       project_id              = google_project.projects[k].project_id
       instance_uri            = try(coalesce(var.slack_config.instance_uri), "")
-      team_id                 = try(nonsensitive(local.effective_slack_team_id), local.effective_slack_team_id)
+      team_id                 = local.effective_slack_team_id
       auth_type               = local.effective_slack_auth_type
       data_source_version     = local.effective_slack_version
       oauth_callback_url      = "https://vertexaisearch.cloud.google.com/oauth-redirect"
@@ -324,7 +324,7 @@ output "workspace_actions_checklist" {
       project_id                   = google_project.projects[k].project_id
       project_number               = google_project.projects[k].number
       enable_workspace_actions     = var.enable_workspace_actions
-      oauth_credentials_configured = (local.effective_workspace_client_id != "" && local.effective_workspace_client_secret != "")
+      oauth_credentials_configured = (local.effective_workspace_client_id != "" && local.has_workspace_client_secret)
       client_id_hint               = local.effective_workspace_client_id != "" ? "${substr(local.effective_workspace_client_id, 0, 12)}..." : "NOT_CONFIGURED"
       authorized_redirect_uris = [
         "https://vertexaisearch.cloud.google.com/console/oauth/default_oauth.html",

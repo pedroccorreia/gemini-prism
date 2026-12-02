@@ -27,6 +27,11 @@ import sys
 import urllib.error
 import urllib.request
 
+try:
+    from scripts import credentials
+except ImportError:
+    import credentials
+
 # Optional POSIX raw terminal support
 try:
     import select
@@ -700,11 +705,7 @@ def audit_inputs(tfvars=None, planned_connectors=None, workdir="."):
         else:
             configured_variables["jira_instance_uri"] = uri
 
-        has_jira_cred = (
-            bool(os.environ.get("TF_VAR_jira_auth")) or
-            os.path.exists(os.path.join(workdir, ".env.jira")) or
-            bool(tfvars.get("jira_auth"))
-        )
+        has_jira_cred = credentials.has_connector_credentials(workdir, "jira", tfvars=tfvars)
         meta_auth = VARIABLE_METADATA["jira_auth"]
         if not has_jira_cred:
             missing_variables.append({
@@ -746,11 +747,7 @@ def audit_inputs(tfvars=None, planned_connectors=None, workdir="."):
     # 4. HubSpot variables if planned
     if "hubspot" in planned_connectors:
         hs_auth_type = str(tfvars.get("hubspot_auth_type", "SERVICE_KEY")).strip().upper()
-        has_hubspot_cred = (
-            bool(os.environ.get("TF_VAR_hubspot_auth")) or
-            os.path.exists(os.path.join(workdir, ".env.hubspot")) or
-            bool(tfvars.get("hubspot_auth"))
-        )
+        has_hubspot_cred = credentials.has_connector_credentials(workdir, "hubspot", tfvars=tfvars)
         meta_hs_auth = VARIABLE_METADATA["hubspot_auth"]
         if has_hubspot_cred:
             configured_variables["hubspot_auth"] = "********"
@@ -772,13 +769,7 @@ def audit_inputs(tfvars=None, planned_connectors=None, workdir="."):
 
     # 5. Workspace Actions OAuth variables if workspace actions enabled
     if is_workspace_actions_enabled(tfvars):
-        has_ws_oauth = (
-            bool(os.environ.get("TF_VAR_workspace_oauth")) or
-            bool(os.environ.get("TF_VAR_workspace_auth")) or
-            os.path.exists(os.path.join(workdir, ".env.workspace")) or
-            (isinstance(tfvars.get("workspace_oauth"), dict) and bool(tfvars["workspace_oauth"].get("client_id"))) or
-            (isinstance(tfvars.get("workspace_auth"), dict) and bool(tfvars["workspace_auth"].get("client_id")))
-        )
+        has_ws_oauth = credentials.has_connector_credentials(workdir, "workspace", tfvars=tfvars)
         meta_ws_oauth = VARIABLE_METADATA["workspace_oauth"]
         if not has_ws_oauth:
             missing_variables.append({
@@ -1020,6 +1011,7 @@ def update_tfvars(tfvars_path, updates, stage=0, allow_enable=False, workdir="."
         "jira_config.instance_uri",
         "jira_config.instance_id",
         "jira_auth",
+        "confluence_auth",
         "slack_instance_uri",
         "slack_team_id",
         "slack_config.instance_uri",
@@ -1032,6 +1024,8 @@ def update_tfvars(tfvars_path, updates, stage=0, allow_enable=False, workdir="."
         "hubspot_config.portal_id",
         "hubspot_config.enable_actions",
         "hubspot_auth",
+        "workspace_oauth",
+        "workspace_auth",
     }
     for k, v in updates.items():
         if k in skip_keys:
@@ -1068,34 +1062,24 @@ def update_tfvars(tfvars_path, updates, stage=0, allow_enable=False, workdir="."
         else:
             content += f"\n{k:21} = {val_repr}\n"
 
-    # Write .env.jira helper if jira_auth is provided
-    if "jira_auth" in updates and updates["jira_auth"]:
-        jira_auth_val = updates["jira_auth"]
-        jira_auth_str = json.dumps(jira_auth_val) if isinstance(jira_auth_val, dict) else str(jira_auth_val)
-        env_jira_path = os.path.join(dir_name, ".env.jira")
-        with open(env_jira_path, "w", encoding="utf-8") as f:
-            f.write(f"export TF_VAR_jira_auth='{jira_auth_str}'\n")
-        try:
-            os.chmod(env_jira_path, 0o600)
-        except Exception:
-            pass
-
-    # Write .env.hubspot helper if hubspot_auth is provided
-    if "hubspot_auth" in updates and updates["hubspot_auth"]:
-        hs_auth_val = updates["hubspot_auth"]
-        if isinstance(hs_auth_val, dict):
-            hs_auth_str = json.dumps(hs_auth_val)
-        elif str(hs_auth_val).strip().startswith("{"):
-            hs_auth_str = str(hs_auth_val).strip()
+    # Write 0600 JSON credential files via credentials.py (never into terraform.tfvars)
+    credential_updates = (
+        ("workspace", updates.get("workspace_oauth") or updates.get("workspace_auth")),
+        ("jira", updates.get("jira_auth")),
+        ("confluence", updates.get("confluence_auth")),
+        ("slack", updates.get("slack_auth")),
+        ("hubspot", updates.get("hubspot_auth")),
+    )
+    for connector_name, raw_auth in credential_updates:
+        if not raw_auth:
+            continue
+        if isinstance(raw_auth, dict):
+            payload = raw_auth
+        elif connector_name == "hubspot" and not str(raw_auth).strip().startswith("{"):
+            payload = {"oauth_access_token": str(raw_auth).strip()}
         else:
-            hs_auth_str = json.dumps({"oauth_access_token": str(hs_auth_val).strip()})
-        env_hs_path = os.path.join(dir_name, ".env.hubspot")
-        with open(env_hs_path, "w", encoding="utf-8") as f:
-            f.write(f"export TF_VAR_hubspot_auth='{hs_auth_str}'\n")
-        try:
-            os.chmod(env_hs_path, 0o600)
-        except Exception:
-            pass
+            payload = str(raw_auth).strip()
+        credentials.write_connector_credentials(dir_name, connector_name, payload)
 
     with open(tfvars_path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -1569,11 +1553,7 @@ def enable_connectors(workdir=".", state_path=None, tfvars_path=None, json_outpu
         if ".atlassian.net" in uri.lower() and auth_type in ("BASIC_AUTH", "API_TOKEN"):
             errors.append("Jira prerequisite invalid: Atlassian Jira Cloud (*.atlassian.net) requires OAuth 2.0 (jira_auth_type = \"OAUTH\").")
 
-        has_jira_cred = (
-            bool(os.environ.get("TF_VAR_jira_auth")) or
-            os.path.exists(os.path.join(workdir, ".env.jira")) or
-            bool(tfvars.get("jira_auth"))
-        )
+        has_jira_cred = credentials.has_connector_credentials(workdir, "jira", tfvars=tfvars)
         if not has_jira_cred:
             errors.append("Jira prerequisite missing: Credentials not found in TF_VAR_jira_auth, .env.jira, or terraform.tfvars.")
 
@@ -1608,11 +1588,7 @@ def enable_connectors(workdir=".", state_path=None, tfvars_path=None, json_outpu
         if "DATA_INGESTION" in hubspot_modes or "FEDERATED" not in hubspot_modes:
             errors.append("HubSpot prerequisite invalid: HubSpot connector must use FEDERATED mode (connector_modes = [\"FEDERATED\"]).")
         hs_auth_type = str(tfvars.get("hubspot_auth_type", "SERVICE_KEY")).strip().upper()
-        has_hubspot_cred = (
-            bool(os.environ.get("TF_VAR_hubspot_auth")) or
-            os.path.exists(os.path.join(workdir, ".env.hubspot")) or
-            bool(tfvars.get("hubspot_auth"))
-        )
+        has_hubspot_cred = credentials.has_connector_credentials(workdir, "hubspot", tfvars=tfvars)
         if not has_hubspot_cred and hs_auth_type not in ("OAUTH", "OAUTH2"):
             errors.append("HubSpot prerequisite missing: Service key / token credentials not found in TF_VAR_hubspot_auth, .env.hubspot, or terraform.tfvars (or set hubspot_auth_type = \"OAUTH\" for Google-Managed OAuth).")
 
@@ -1658,34 +1634,9 @@ def enable_connectors(workdir=".", state_path=None, tfvars_path=None, json_outpu
 
 def resolve_workspace_oauth(tfvars=None, workdir="."):
     """Resolve Workspace 3LO OAuth client_id and client_secret from environment, .env.workspace, or tfvars."""
-    for env_key in ("TF_VAR_workspace_oauth", "TF_VAR_workspace_auth"):
-        raw = os.environ.get(env_key, "").strip()
-        if raw:
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict) and parsed.get("client_id"):
-                    return str(parsed.get("client_id", "")).strip(), str(parsed.get("client_secret", "")).strip()
-            except Exception:
-                pass
-
-    env_file = os.path.join(workdir, ".env.workspace")
-    if os.path.exists(env_file):
-        try:
-            with open(env_file, "r", encoding="utf-8") as f:
-                content = f.read()
-            for match in re.finditer(r"TF_VAR_workspace_(?:oauth|auth)\s*=\s*['\"]?(\{.*?\})['\"]?", content):
-                parsed = json.loads(match.group(1))
-                if isinstance(parsed, dict) and parsed.get("client_id"):
-                    return str(parsed.get("client_id", "")).strip(), str(parsed.get("client_secret", "")).strip()
-        except Exception:
-            pass
-
-    if isinstance(tfvars, dict):
-        for key in ("workspace_oauth", "workspace_auth"):
-            val = tfvars.get(key)
-            if isinstance(val, dict) and val.get("client_id"):
-                return str(val.get("client_id", "")).strip(), str(val.get("client_secret", "")).strip()
-
+    for parsed in credentials.iter_connector_credentials(workdir, "workspace", tfvars=tfvars):
+        if parsed.get("client_id"):
+            return str(parsed.get("client_id", "")).strip(), str(parsed.get("client_secret", "")).strip()
     return "", ""
 
 
@@ -1694,45 +1645,16 @@ def resolve_hubspot_auth(tfvars=None, workdir="."):
     Note: oauth_access_token belongs only in top-level connector params, never in actionConfig.actionParams."""
     base_params = {"schema": "HubSpotV3"}
 
-    def _extract(parsed):
-        if not isinstance(parsed, dict):
-            return {}
-        out = dict(base_params)
+    for parsed in credentials.iter_connector_credentials(workdir, "hubspot", tfvars=tfvars):
         cid = str(parsed.get("client_id", "")).strip()
         csec = str(parsed.get("client_secret", "")).strip()
         if cid:
+            out = dict(base_params)
             out["auth_type"] = "OAUTH"
             out["client_id"] = cid
             if csec:
                 out["client_secret"] = csec
             return out
-        return {}
-
-    raw = os.environ.get("TF_VAR_hubspot_auth", "").strip()
-    if raw:
-        try:
-            res = _extract(json.loads(raw))
-            if res:
-                return res
-        except Exception:
-            pass
-
-    env_file = os.path.join(workdir, ".env.hubspot")
-    if os.path.exists(env_file):
-        try:
-            with open(env_file, "r", encoding="utf-8") as f:
-                content = f.read()
-            for match in re.finditer(r"TF_VAR_hubspot_auth\s*=\s*['\"]?(\{.*?\})['\"]?", content):
-                res = _extract(json.loads(match.group(1)))
-                if res:
-                    return res
-        except Exception:
-            pass
-
-    if isinstance(tfvars, dict) and isinstance(tfvars.get("hubspot_auth"), dict):
-        res = _extract(tfvars.get("hubspot_auth"))
-        if res:
-            return res
 
     return base_params
 

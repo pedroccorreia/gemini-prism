@@ -245,6 +245,7 @@ stateDiagram-v2
    ```bash
    make apply-connectors
    ```
+   *(Connector credential files `.env.workspace`, `.env.jira`, `.env.confluence`, `.env.slack`, and `.env.hubspot` are stored as `0600` JSON and loaded automatically by `Makefile` via `scripts/credentials.py` without shell sourcing.)*
 
 **Done when:**
 - `terraform output -json search_engine_names` contains all configured environments.

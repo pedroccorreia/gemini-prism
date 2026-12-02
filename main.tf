@@ -156,10 +156,12 @@ locals {
     trimspace(nonsensitive(try(var.workspace_auth.client_id, "")))
   ), "")
 
-  effective_workspace_client_secret = try(coalesce(
-    trimspace(nonsensitive(try(var.workspace_oauth.client_secret, ""))),
-    trimspace(nonsensitive(try(var.workspace_auth.client_secret, "")))
-  ), "")
+  effective_workspace_client_secret = sensitive(try(coalesce(
+    trimspace(try(var.workspace_oauth.client_secret, "")),
+    trimspace(try(var.workspace_auth.client_secret, ""))
+  ), ""))
+
+  has_workspace_client_secret = try(nonsensitive(local.effective_workspace_client_secret != ""), local.effective_workspace_client_secret != "")
 
   # Workspace connectors per environment (when enabled)
   workspace_environment_connectors = var.enable_connectors ? {
@@ -189,14 +191,7 @@ locals {
       static_ip_enabled            = null
       auto_run_disabled            = null
       incremental_sync_disabled    = null
-      params                       = {}
-      action_params = (var.enable_workspace_actions || try(coalesce(var.workspace_actions_config[pair[1]].enable_actions, false), false)) ? merge(
-        { "auth_type" = "OAUTH" },
-        local.effective_workspace_client_id != "" ? { "client_id" = local.effective_workspace_client_id } : {},
-        local.effective_workspace_client_secret != "" ? { "client_secret" = local.effective_workspace_client_secret } : {},
-        try(coalesce(var.workspace_actions_config[pair[1]].action_params, {}), {})
-      ) : {}
-      enable_actions = (var.enable_workspace_actions || try(coalesce(var.workspace_actions_config[pair[1]].enable_actions, false), false))
+      enable_actions               = (var.enable_workspace_actions || try(coalesce(var.workspace_actions_config[pair[1]].enable_actions, false), false))
       enabled_actions = (var.enable_workspace_actions || try(coalesce(var.workspace_actions_config[pair[1]].enable_actions, false), false)) ? (
         length(try(coalesce(var.workspace_actions_config[pair[1]].enabled_actions, []), [])) > 0
         ? var.workspace_actions_config[pair[1]].enabled_actions
@@ -204,6 +199,23 @@ locals {
       ) : []
       instance_uri = ""
     }
+  } : {}
+
+  workspace_connector_params = var.enable_connectors ? {
+    for pair in setproduct(keys(local.environments), tolist(var.workspace_connectors)) :
+    "${pair[0]}-${pair[1]}" => sensitive({})
+  } : {}
+
+  workspace_connector_action_params = var.enable_connectors ? {
+    for pair in setproduct(keys(local.environments), tolist(var.workspace_connectors)) :
+    "${pair[0]}-${pair[1]}" => sensitive(
+      (var.enable_workspace_actions || try(coalesce(var.workspace_actions_config[pair[1]].enable_actions, false), false)) ? merge(
+        { "auth_type" = "OAUTH" },
+        local.effective_workspace_client_id != "" ? { "client_id" = local.effective_workspace_client_id } : {},
+        local.effective_workspace_client_secret != "" ? { "client_secret" = local.effective_workspace_client_secret } : {},
+        try(coalesce(var.workspace_actions_config[pair[1]].action_params, {}), {})
+      ) : {}
+    )
   } : {}
 
   # Map user-friendly or legacy auth type to canonical Discovery Engine auth_type
@@ -273,7 +285,15 @@ locals {
       auto_run_disabled            = var.jira_config.auto_run_disabled
       incremental_sync_disabled    = (local.effective_jira_data_source == "jira_server" || contains(coalesce(var.jira_config.connector_modes, ["FEDERATED"]), "FEDERATED")) ? null : var.jira_config.incremental_sync_disabled
       instance_uri                 = try(coalesce(var.jira_config.instance_uri), "")
-      params = local.effective_jira_data_source == "jira_server" ? merge(
+      enable_actions               = coalesce(var.jira_config.enable_actions, false)
+      enabled_actions              = coalesce(var.jira_config.enabled_actions, [])
+    }
+  } : {}
+
+  jira_connector_params = var.enable_jira_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-jira" => sensitive(
+      local.effective_jira_data_source == "jira_server" ? merge(
         { "api_token_type" = "BASIC_AUTH" },
         trimspace(try(coalesce(var.jira_auth.user_account), "")) != "" ? { "username" = var.jira_auth.user_account } : {},
         trimspace(try(coalesce(var.jira_auth.api_token), "")) != "" ? { "api_token" = var.jira_auth.api_token } : {},
@@ -285,16 +305,20 @@ locals {
         trimspace(try(coalesce(var.jira_auth.client_secret), "")) != "" ? { "client_secret" = var.jira_auth.client_secret } : {},
         coalesce(var.jira_config.extra_params, {})
       )
-      action_params = merge(
+    )
+  } : {}
+
+  jira_connector_action_params = var.enable_jira_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-jira" => sensitive(
+      merge(
         try(coalesce(var.jira_config.instance_uri), "") != "" ? { "instance_uri" = var.jira_config.instance_uri } : {},
         local.effective_jira_instance_id != "" ? { "instance_id" = local.effective_jira_instance_id } : {},
         { "auth_type" = "OAUTH" },
         trimspace(try(coalesce(var.jira_auth.client_id), "")) != "" ? { "client_id" = var.jira_auth.client_id } : {},
         trimspace(try(coalesce(var.jira_auth.client_secret), "")) != "" ? { "client_secret" = var.jira_auth.client_secret } : {}
       )
-      enable_actions  = coalesce(var.jira_config.enable_actions, false)
-      enabled_actions = coalesce(var.jira_config.enabled_actions, [])
-    }
+    )
   } : {}
 
   # Map user-friendly or legacy auth type to canonical Discovery Engine auth_type for Confluence
@@ -318,25 +342,25 @@ locals {
     local.effective_jira_instance_id
   ), "")
 
-  effective_confluence_client_id = try(coalesce(
-    trimspace(nonsensitive(try(var.confluence_auth.client_id, ""))),
-    trimspace(nonsensitive(try(var.jira_auth.client_id, "")))
-  ), "")
+  effective_confluence_client_id = sensitive(try(coalesce(
+    trimspace(try(var.confluence_auth.client_id, "")),
+    trimspace(try(var.jira_auth.client_id, ""))
+  ), ""))
 
-  effective_confluence_client_secret = try(coalesce(
-    trimspace(nonsensitive(try(var.confluence_auth.client_secret, ""))),
-    trimspace(nonsensitive(try(var.jira_auth.client_secret, "")))
-  ), "")
+  effective_confluence_client_secret = sensitive(try(coalesce(
+    trimspace(try(var.confluence_auth.client_secret, "")),
+    trimspace(try(var.jira_auth.client_secret, ""))
+  ), ""))
 
-  effective_confluence_user_account = try(coalesce(
-    trimspace(nonsensitive(try(var.confluence_auth.user_account, ""))),
-    trimspace(nonsensitive(try(var.jira_auth.user_account, "")))
-  ), "")
+  effective_confluence_user_account = sensitive(try(coalesce(
+    trimspace(try(var.confluence_auth.user_account, "")),
+    trimspace(try(var.jira_auth.user_account, ""))
+  ), ""))
 
-  effective_confluence_api_token = try(coalesce(
-    trimspace(nonsensitive(try(var.confluence_auth.api_token, ""))),
-    trimspace(nonsensitive(try(var.jira_auth.api_token, "")))
-  ), "")
+  effective_confluence_api_token = sensitive(try(coalesce(
+    trimspace(try(var.confluence_auth.api_token, "")),
+    trimspace(try(var.jira_auth.api_token, ""))
+  ), ""))
 
   # Default data source and version based on auth type:
   # Discovery Engine 'confluence' (Cloud) v4 supports FEDERATED and ACTIONS via OAuth (instance_uri, instance_id, client_id, client_secret),
@@ -416,7 +440,15 @@ locals {
       auto_run_disabled            = var.confluence_config.auto_run_disabled
       incremental_sync_disabled    = (local.effective_confluence_data_source == "confluence_server" || contains(coalesce(var.confluence_config.connector_modes, ["FEDERATED"]), "FEDERATED")) ? null : var.confluence_config.incremental_sync_disabled
       instance_uri                 = local.effective_confluence_instance_uri
-      params = local.effective_confluence_data_source == "confluence_server" ? merge(
+      enable_actions               = coalesce(var.confluence_config.enable_actions, false)
+      enabled_actions              = coalesce(var.confluence_config.enabled_actions, [])
+    }
+  } : {}
+
+  confluence_connector_params = var.enable_confluence_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-confluence" => sensitive(
+      local.effective_confluence_data_source == "confluence_server" ? merge(
         { "api_token_type" = "BASIC_AUTH" },
         local.effective_confluence_user_account != "" ? { "username" = local.effective_confluence_user_account } : {},
         local.effective_confluence_api_token != "" ? { "password" = local.effective_confluence_api_token } : {},
@@ -428,16 +460,20 @@ locals {
         local.effective_confluence_client_secret != "" ? { "client_secret" = local.effective_confluence_client_secret } : {},
         coalesce(var.confluence_config.extra_params, {})
       )
-      action_params = merge(
+    )
+  } : {}
+
+  confluence_connector_action_params = var.enable_confluence_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-confluence" => sensitive(
+      merge(
         local.effective_confluence_instance_uri != "" ? { "instance_uri" = local.effective_confluence_instance_uri } : {},
         local.effective_confluence_instance_id != "" ? { "instance_id" = local.effective_confluence_instance_id } : {},
         { "auth_type" = "OAUTH" },
         local.effective_confluence_client_id != "" ? { "client_id" = local.effective_confluence_client_id } : {},
         local.effective_confluence_client_secret != "" ? { "client_secret" = local.effective_confluence_client_secret } : {}
       )
-      enable_actions  = coalesce(var.confluence_config.enable_actions, false)
-      enabled_actions = coalesce(var.confluence_config.enabled_actions, [])
-    }
+    )
   } : {}
 
   # Map user-friendly Slack auth type to canonical Discovery Engine auth_type
@@ -454,11 +490,11 @@ locals {
     trimspace(try(var.slack_config.team_id, ""))
   ), "")
 
-  effective_slack_token = try(coalesce(
+  effective_slack_token = sensitive(try(coalesce(
     trimspace(try(var.slack_auth.bot_token, "")),
     trimspace(try(var.slack_auth.user_token, "")),
     trimspace(try(var.slack_auth.api_token, ""))
-  ), "")
+  ), ""))
 
   # Default data source version: Discovery Engine production pins "slack" to v3 (PUBLIC_GA Federated + Actions)
   default_slack_version     = 3
@@ -511,7 +547,15 @@ locals {
       auto_run_disabled            = local.is_slack_federated ? null : var.slack_config.auto_run_disabled
       incremental_sync_disabled    = local.is_slack_federated ? null : var.slack_config.incremental_sync_disabled
       instance_uri                 = try(coalesce(var.slack_config.instance_uri), "")
-      params = local.is_slack_federated ? merge(
+      enable_actions               = coalesce(var.slack_config.enable_actions, false)
+      enabled_actions              = coalesce(var.slack_config.enabled_actions, [])
+    }
+  } : {}
+
+  slack_connector_params = var.enable_slack_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-slack" => sensitive(
+      local.is_slack_federated ? merge(
         { "unused_auth_param" = "unused" },
         coalesce(var.slack_config.extra_params, {})
         ) : merge(
@@ -520,7 +564,13 @@ locals {
         local.effective_slack_token != "" ? { "auth_token" = local.effective_slack_token } : {},
         coalesce(var.slack_config.extra_params, {})
       )
-      action_params = trimspace(try(coalesce(var.slack_auth.client_id), "")) != "" ? {
+    )
+  } : {}
+
+  slack_connector_action_params = var.enable_slack_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-slack" => sensitive(
+      trimspace(try(coalesce(var.slack_auth.client_id), "")) != "" ? {
         "auth_type"     = "OAUTH"
         "auth_key"      = "ByoOAuth"
         "client_id"     = var.slack_auth.client_id
@@ -529,9 +579,7 @@ locals {
         "auth_type" = "OAUTH"
         "auth_key"  = "OAuth"
       }
-      enable_actions  = coalesce(var.slack_config.enable_actions, false)
-      enabled_actions = coalesce(var.slack_config.enabled_actions, [])
-    }
+    )
   } : {}
 
   # Entity parameters for Google People & Org Directory
@@ -573,14 +621,22 @@ locals {
       auto_run_disabled            = coalesce(var.people_directory_config.auto_run_disabled, false)
       incremental_sync_disabled    = false
       instance_uri                 = ""
-      params = {
-        "impersonated_user_email_address" = var.workspace_admin_email
-        "super_admin_service_account"     = "service-${google_project.projects[env_key].number}@gcp-sa-discoveryengine.iam.gserviceaccount.com"
-      }
-      action_params   = {}
-      enable_actions  = false
-      enabled_actions = []
+      enable_actions               = false
+      enabled_actions              = []
     }
+  } : {}
+
+  people_directory_connector_params = var.enable_people_directory_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-people-directory" => sensitive({
+      "impersonated_user_email_address" = var.workspace_admin_email
+      "super_admin_service_account"     = "service-${google_project.projects[env_key].number}@gcp-sa-discoveryengine.iam.gserviceaccount.com"
+    })
+  } : {}
+
+  people_directory_connector_action_params = var.enable_people_directory_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-people-directory" => sensitive({})
   } : {}
 
   # Normalize singular/plural HubSpot CRM entity names to Discovery Engine schema
@@ -597,13 +653,13 @@ locals {
     "meeting" = "meetings"
   }
 
-  effective_hubspot_token = try(coalesce(
+  effective_hubspot_token = sensitive(try(coalesce(
     trimspace(try(var.hubspot_auth.oauth_access_token, "")),
     trimspace(try(var.hubspot_auth.service_key, "")),
     trimspace(try(var.hubspot_auth.private_app_access_token, "")),
     trimspace(try(var.hubspot_auth.api_token, "")),
     trimspace(try(var.hubspot_auth.bearer_token, ""))
-  ), "")
+  ), ""))
 
   default_hubspot_actions = [
     "manage_crm_objects"
@@ -637,22 +693,34 @@ locals {
       auto_run_disabled            = var.hubspot_config.auto_run_disabled
       incremental_sync_disabled    = local.is_hubspot_federated ? null : var.hubspot_config.incremental_sync_disabled
       instance_uri                 = try(coalesce(var.hubspot_config.instance_uri), "https://api.hubapi.com")
-      params = merge(
+      enable_actions               = coalesce(var.hubspot_config.enable_actions, false)
+      enabled_actions              = local.default_hubspot_actions
+    }
+  } : {}
+
+  hubspot_connector_params = var.enable_hubspot_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-hubspot" => sensitive(
+      merge(
         local.effective_hubspot_token != "" ? { "oauth_access_token" = local.effective_hubspot_token } : { "unused_auth_param" = "unused" },
         trimspace(try(coalesce(var.hubspot_auth.client_id), "")) != "" ? { "client_id" = var.hubspot_auth.client_id } : {},
         trimspace(try(coalesce(var.hubspot_auth.client_secret), "")) != "" ? { "client_secret" = var.hubspot_auth.client_secret } : {},
         trimspace(try(coalesce(var.hubspot_auth.refresh_token), "")) != "" ? { "refresh_token" = var.hubspot_auth.refresh_token } : {},
         coalesce(var.hubspot_config.extra_params, {})
       )
-      action_params = trimspace(try(coalesce(var.hubspot_auth.client_id), "")) != "" ? {
+    )
+  } : {}
+
+  hubspot_connector_action_params = var.enable_hubspot_connector ? {
+    for env_key, env_val in local.environments :
+    "${env_key}-hubspot" => sensitive(
+      trimspace(try(coalesce(var.hubspot_auth.client_id), "")) != "" ? {
         "auth_type"     = "OAUTH"
         "auth_key"      = "ByoOAuth"
         "client_id"     = var.hubspot_auth.client_id
         "client_secret" = try(coalesce(var.hubspot_auth.client_secret), "")
       } : {}
-      enable_actions  = coalesce(var.hubspot_config.enable_actions, false)
-      enabled_actions = local.default_hubspot_actions
-    }
+    )
   } : {}
 
   environment_connectors = merge(
@@ -662,6 +730,24 @@ locals {
     local.slack_environment_connectors,
     local.people_directory_environment_connectors,
     local.hubspot_environment_connectors
+  )
+
+  connector_params = merge(
+    local.workspace_connector_params,
+    local.jira_connector_params,
+    local.confluence_connector_params,
+    local.slack_connector_params,
+    local.people_directory_connector_params,
+    local.hubspot_connector_params
+  )
+
+  connector_action_params = merge(
+    local.workspace_connector_action_params,
+    local.jira_connector_action_params,
+    local.confluence_connector_action_params,
+    local.slack_connector_action_params,
+    local.people_directory_connector_action_params,
+    local.hubspot_connector_action_params
   )
 
   # Domain-Wide Delegation OAuth scopes required for Workspace connectors & user directory
@@ -880,7 +966,7 @@ resource "google_discovery_engine_data_connector" "connectors" {
   collection_display_name      = "${each.value.display_name} Collection"
   data_source                  = each.value.data_source
   data_source_version          = each.value.data_source_version
-  params                       = each.value.params
+  params                       = sensitive(local.connector_params[each.key])
   refresh_interval             = each.value.refresh_interval
   incremental_refresh_interval = each.value.incremental_refresh_interval
   sync_mode                    = each.value.sync_mode
@@ -924,7 +1010,7 @@ resource "google_discovery_engine_data_connector" "connectors" {
     for_each = (each.value.enable_actions || ((each.value.connector == "slack" || each.value.connector == "hubspot") && contains(each.value.connector_modes, "FEDERATED"))) ? [1] : []
     content {
       create_bap_connection = true
-      action_params         = each.value.action_params
+      action_params         = sensitive(local.connector_action_params[each.key])
     }
   }
 

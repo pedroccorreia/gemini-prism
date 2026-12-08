@@ -8,6 +8,7 @@
   <a href="docs/CONNECTORS_ROADMAP.md"><img src="https://img.shields.io/badge/Connectors-9_Streams_GA_(v1.5)-00F5D4?style=flat-square&logo=target&logoColor=black" alt="Connectors" /></a>
   <a href="https://cloud.google.com/vertex-ai-search-and-conversation"><img src="https://img.shields.io/badge/Gemini_Enterprise-Vertex_AI_Search-4285F4?style=flat-square&logo=googlecloud&logoColor=white" alt="Gemini Enterprise" /></a>
   <a href="https://www.terraform.io/"><img src="https://img.shields.io/badge/Terraform-%3E=_1.5.0-7B42BC?style=flat-square&logo=terraform&logoColor=white" alt="Terraform" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-22C55E?style=flat-square" alt="License: Apache 2.0" /></a>
 </p>
 
 # Prism — Gemini Enterprise Customer Provisioning Engine
@@ -60,7 +61,7 @@ All Workspace and third-party SaaS connectors run in real-time **`FEDERATED`** m
 
 | Connector | Streams / Entities | Mode | Auth Architecture | Stage 2 Helper |
 | :--- | :--- | :--- | :--- | :--- |
-| **Google Workspace** | Gmail, Calendar, Drive, Chat | `FEDERATED` + optional `ACTIONS` | Service Agent DWD (`uniqueId`) + 3LO Web OAuth (`TF_VAR_workspace_oauth`) | `make dwd-checklist`<br/>`make workspace-actions-checklist` |
+| **Google Workspace** | Gmail, Calendar, Drive, Chat | `FEDERATED` + optional `ACTIONS` | Service Agent DWD (`uniqueId`) + Google-managed OAuth (**0 extra secrets**) | `make dwd-checklist`<br/>`make workspace-actions-checklist` |
 | **People Directory** | Profiles, Org Chart, Hierarchy, Schemas | `DATA_INGESTION` (Incremental) | Reuses Workspace DWD (**0 extra secrets**) | `make people-checklist` |
 | **Atlassian Jira** | Projects, Issues, Comments, Attachments, Worklogs | `FEDERATED` + optional `ACTIONS` | Atlassian 3LO OAuth 2.0 (`TF_VAR_jira_auth`) | `make jira-checklist` |
 | **Atlassian Confluence** | Spaces, Pages, Blogs, Attachments, Comments | `FEDERATED` + optional `ACTIONS` | 3LO OAuth 2.0 (auto-inherits shared Jira auth/URI) | `make confluence-checklist` |
@@ -149,7 +150,7 @@ make verify WAIT=15m                          # Stage 5: Poll until ACTIVE & pri
 
 # ── Stage 2 Admin Checklists & Day-2 Operations ───────────────────────────────
 make dwd-checklist               # Print 21-digit numeric Client ID & 12-scope CSV
-make workspace-actions-checklist # Print 3LO Web OAuth redirect URIs for Workspace Actions
+make workspace-actions-checklist # Print Workspace Actions Google-managed OAuth & admin allowlist checklist
 make jira-checklist              # Print Atlassian Jira 3LO callback URL, scopes & cloudId
 make confluence-checklist        # Print Confluence 3LO setup (or shared Jira fallback)
 make slack-checklist             # Print Slack v3 Federated + MCP setup
@@ -192,3 +193,11 @@ make test                        # Run contract tests (test_red.py), fmt & terra
 ├── outputs.tf               # Environment project IDs, console URLs & DWD metadata outputs
 └── terraform.tfvars.example # Reference customer configuration template
 ```
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [SECURITY.md](SECURITY.md) for security reporting.
+
+*Disclaimer: This is not an officially supported Google product.*
